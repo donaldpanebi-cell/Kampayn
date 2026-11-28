@@ -1,6 +1,6 @@
 {
   "name": "panugo-chart-lab",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Panugo Chart Lab — music analysis & rhythm chart workshop",
   "scripts": {
@@ -11,7 +11,8 @@
     "typecheck": "tsc --noEmit",
     "test:analysis": "tsx scripts/test-analysis.mts",
     "test:chart": "tsx scripts/test-chart.mts",
-    "test": "npm run test:analysis && npm run test:chart"
+    "test:gameplay": "tsx scripts/test-gameplay.mts",
+    "test": "npm run test:analysis && npm run test:chart && npm run test:gameplay"
   },
   "dependencies": {
     "next": "15.5.4",

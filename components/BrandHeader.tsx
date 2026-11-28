@@ -7,11 +7,11 @@ export function BrandHeader() {
         </span>
         <div className="brand-text">
           <h1>PANUGO CHART LAB</h1>
-          <p>Music analysis &amp; rhythm chart workshop</p>
+          <p>Music analysis, chart workshop &amp; playable preview</p>
         </div>
       </div>
       <div className="topbar-meta">
-        <span className="chip chip-quiet">Phase 2</span>
+        <span className="chip chip-quiet">Phase 3</span>
         <span className="chip chip-live">
           <span className="dot" aria-hidden="true" />
           Browser-local processing

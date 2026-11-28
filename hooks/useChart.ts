@@ -37,6 +37,8 @@ export interface ChartWorkspace {
   resetSettings: () => void;
   generate: () => void;
   regenerate: () => void;
+  /** Build a chart for a difficulty without touching the current chart state. */
+  buildChart: (difficulty: ChartDifficulty) => Chart | null;
   select: (id: string | null) => void;
   addAt: (time: number) => void;
   removeSelected: () => void;
@@ -94,6 +96,22 @@ export function useChart(track: TrackInfo | null, analysis: AnalysisResult | nul
   );
 
   const generate = useCallback(() => generateWith(settings), [generateWith, settings]);
+
+  const buildChart = useCallback(
+    (difficulty: ChartDifficulty): Chart | null => {
+      if (!analysis || !track) return null;
+      try {
+        return generateChart({
+          analysis,
+          song: { name: track.name, duration: track.duration },
+          settings: settingsForDifficulty(difficulty, settings.seed),
+        });
+      } catch {
+        return null;
+      }
+    },
+    [analysis, track, settings.seed],
+  );
 
   const regenerate = useCallback(() => {
     const next: ChartSettings = {
@@ -210,6 +228,7 @@ export function useChart(track: TrackInfo | null, analysis: AnalysisResult | nul
     resetSettings,
     generate,
     regenerate,
+    buildChart,
     select,
     addAt,
     removeSelected,
