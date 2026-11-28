@@ -1,0 +1,16 @@
+{
+  "bpm": 120.06,
+  "bpmConfidence": 0.956,
+  "beats": 39,
+  "onsets": 89,
+  "accents": 89,
+  "events": 16,
+  "sections": 1,
+  "share": {
+    "low": 0.7911,
+    "lowMid": 0.1912,
+    "mid": 0.0056,
+    "highMid": 0.0051,
+    "high": 0.007
+  }
+}
