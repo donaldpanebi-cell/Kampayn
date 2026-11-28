@@ -12,6 +12,10 @@ rather than laying a tile on every beat, assigns lanes with playability rules, g
 **Easy** and **Hard** charts, lets you inspect and edit the result on the timeline, and exports it
 as JSON or CSV.
 
+Phase 3 makes those charts playable: a four-lane falling-tile preview driven by the audio clock,
+with timing windows, judgements, scoring, combos, pause/restart and a results screen. It consumes
+the chart exactly as generated or edited — it never invents events.
+
 Everything runs in the browser. Audio and charts never leave the tab — no backend, no account, no
 API key, no paid service.
 
@@ -33,6 +37,7 @@ npm run lint           # eslint
 npm run test           # both suites below
 npm run test:analysis  # Phase 1 pipeline checks + sample generation
 npm run test:chart     # Phase 2 generator/editor/export checks
+npm run test:gameplay  # Phase 3 engine: timing, judgements, scoring, restart, completion
 ```
 
 Node 20+ is required (developed on Node 24).
@@ -84,6 +89,20 @@ The bundled sample WAV is served as a static asset like any other file.
   difficulty.
 - Export JSON (full chart document) and CSV (one row per event). Audio is never exported.
 
+### Gameplay preview (Phase 3)
+
+- **Open gameplay preview** from the chart panel or the strip below it. The game uses the current
+  chart — timestamps, lanes and manual edits included.
+- Four vertical lanes, tiles falling to a fixed hit line, lane-coloured pads, a live score,
+  accuracy, miss count, combo, difficulty, song progress, pause and exit.
+- Ready screen shows the song, duration, both Easy and Hard tile counts, timing windows and the
+  control legend. Start begins a 3-second countdown; sound begins when the countdown reaches zero.
+- Keyboard `D F J K` or the arrow keys; four large touch pads on phones/tablets. `Esc` pauses,
+  `Space` pauses/resumes.
+- Pause freezes audio, tiles and judgement processing. Restart resets score, combo, consumed tiles
+  and playback position. Results appear only when the song ends, with Perfect/Good/Miss counts, max
+  combo, accuracy, difficulty, duration and chart size.
+
 ## Architecture
 
 ```
@@ -95,6 +114,7 @@ components/
   AnalysisPanel.tsx          Phase 1 statistics, energy, bands, sections, warnings
   ChartControls.tsx          difficulty + generation sliders + generate/regenerate
   ChartPanel.tsx             chart statistics, lane/density charts, inspector, editing, export
+  GameplayPreview.tsx        ready/countdown/playing/paused/results, audio clock, input, HUD
 hooks/
   useWorkspace.ts            track lifecycle + analysis state machine
   useTransport.ts            HTMLAudioElement transport
@@ -123,13 +143,21 @@ lib/chart/
   edit.ts                    pure add/delete/lane/nudge operations
   export.ts                  JSON + CSV serialization
   palette.ts                 shared lane colours/names
+lib/game/
+  config.ts                  fall duration, hit windows, scores, countdown, lane keys, dimensions
+  types.ts                   tiles, judgements, snapshots, effects, press results
+  clock.ts                   countdown helpers and song-completion check
+  layout.ts                  board geometry + time-to-position projection
+  engine.ts                  framework-free judgement/score/combo/miss state machine
+  draw.ts                    canvas renderer (lanes, hit line, tiles, feedback, countdown)
 workers/analysis.worker.ts   worker entry: owns the signal, runs the pipeline
 scripts/test-analysis.mts    Phase 1 headless checks + sample generation
 scripts/test-chart.mts       Phase 2 headless checks (selection, lanes, edits, exports)
+scripts/test-gameplay.mts    Phase 3 headless checks (timing, judgements, scoring, flow)
 ```
 
-React components never contain generation logic. `lib/chart/*` is framework-free TypeScript and is
-used unchanged by the tests, the UI and (in the future) a gameplay engine.
+React components never contain generation or gameplay logic. `lib/chart/*` and `lib/game/*` are
+framework-free TypeScript used unchanged by the tests, the UI and the canvas renderer.
 
 ## How the chart generator works
 
@@ -275,6 +303,62 @@ The structure is directly usable by a future falling-tile engine: spawn time can
 
 One row per event, in chart order.
 
+## How the gameplay engine works
+
+### Song clock and tile positions
+
+The game never accumulates its own time. While playing, `songTime` is read from the audio element's
+`currentTime` on every animation frame, and each tile is projected from that value:
+
+```
+progress = 1 - (targetTime - songTime) / fallDuration
+centreY  = hitLineY - (1 - progress) * travel
+```
+
+At `songTime === targetTime` the progress is 1 and the tile centre is exactly on the hit line,
+independent of frame rate, pauses or seeks. A tile becomes visible `fallDuration` (1.85 s) before
+its timestamp. Countdown and game start share one handover: the countdown uses the high-resolution
+clock, then at zero the audio restarts at 0 and the audio clock becomes authoritative. Pre-roll
+tiles are drawn at negative song time, so they are already in flight when the music begins.
+
+Pausing pauses the audio and cancels the animation loop, leaving the last drawn frame frozen.
+Resuming seeks the audio back to that frozen song time and restarts the loop; the engine holds the
+judgement state, so nothing is counted twice.
+
+### Input, judgements and misses
+
+`GameEngine` (in `lib/game/engine.ts`) copies the chart events into time-sorted tiles and keeps a
+per-lane index. A lane press only looks at unjudged tiles in that lane, chooses the nearest one
+inside the Good window, and consumes it; the same tile can never be hit twice, and a press in the
+wrong lane does nothing. Tiles that pass `target + goodWindow` are registered as misses exactly
+once, even if the miss happens inside a press rather than an animation frame.
+
+`lib/game/config.ts` centralises the rules:
+
+| Rule | Default |
+| --- | --- |
+| Fall duration | 1.85 s |
+| Perfect window | ±50 ms, 100 points |
+| Good window | ±100 ms, 60 points |
+| Miss | outside Good, 0 points, breaks combo |
+| Countdown | 3 s |
+| Lanes | `D`/`←`, `F`/`↓`, `J`/`↑`, `K`/`→` |
+
+Score is the sum of judgement values. Accuracy is `earned points / (judged tiles × 100)` from the
+actual judgements. A miss resets the current combo; `maxCombo` is kept.
+
+### Rendering and lifecycle
+
+The playfield is one `<canvas>` painted by a single `requestAnimationFrame` loop. Only tiles inside
+the fall window and unjudged tiles are drawn; the loop stops when paused, complete, exited or
+unmounted. React state changes only when a judgement changes the HUD, so dense Hard charts do not
+re-render the tree per frame. Progress and the song clock are written straight to DOM nodes.
+
+Completion is driven by the audio: the element's `ended` event (or the song clock reaching the
+duration) finishes the run and sweeps any unjudged tiles. Hitting the last tile does not end the
+song early. Restarting constructs a new engine from the same chart object, so timestamps and lanes
+are never altered.
+
 ## Editing
 
 Edits are pure, immutable operations (`lib/chart/edit.ts`) recorded by `useChart` so they can be
@@ -298,6 +382,12 @@ Keyboard: `Delete`/`Backspace` removes the selected tile, `Ctrl/⌘ + Z` undoes 
   accents preserved, determinism, density/spacing/off-beat settings, distinct Easy/Hard charts,
   add/delete/lane/nudge edits and refusals, undo snapshots, statistics arithmetic, density buckets,
   JSON schema and CSV rows/values.
+- `npm run test:gameplay` — **29/29 checks**: spawn timing and window selection, position
+  projection, exact hit-line synchronisation at several fall durations, perfect/good/miss
+  judgements, wrong-lane refusal, duplicate-hit prevention, one-shot miss detection, combo growth
+  and break, score and accuracy arithmetic, restart reset, pause/resume and backward-clock safety,
+  countdown handover, completion rules, 40 ms-spaced events, a 900-tile dense chart, Easy/Hard charts
+  from a real analysis pass, unchanged lanes/timestamps, edited-chart compatibility and lane mapping.
 - `npm run typecheck`, `npm run lint`, `npm run build` — all clean; the static export includes the
   worker chunk.
 - Browser pass (Chromium, production-like dev server): loaded the sample, analysed it, generated
@@ -307,6 +397,16 @@ Keyboard: `Delete`/`Backspace` removes the selected tile, `Ctrl/⌘ + Z` undoes 
   advancing, exported JSON and CSV and validated the downloaded files, switched density and
   regenerated (49 → 28 tiles), and checked a 390 px viewport for horizontal overflow (none).
   Zero console errors.
+- Phase 3 browser pass (Chromium, dev server): opened the gameplay preview from the Hard chart,
+  saw both Easy (16) and Hard (49) tile counts on the ready screen, counted in and played; pressed
+  D/F/J/K and the touch pads, scoring 2,380 with 16 perfect, 13 good and 20 misses over 49 judged
+  events, max combo 29, accuracy 48.6% (2,380 / 4,900). Verified pause froze the clock at 0:01.3 for
+  1.5 s while audio and miss counts stopped, and resume continued to 0:02.7 with the elapsed misses
+  applied once. Restart returned to 0:00 and a fresh countdown, replaying and registering
+  judgements again. Returned to the editor with the chart intact, added a tile (49 → 50) and undid
+  it (49), and re-exported the JSON (49 events, all times ≤ 11.854 s). At 390 × 844 the game had no
+  horizontal overflow, a 374 × 675 playfield and four 88 × 54 touch pads; touch pointer input
+  scored 760 points. No console errors.
 
 Not tested: real commercial music (no licensed audio in the repo), MP3/OGG/FLAC decode on every
 browser (delegated to the browser decoder), Safari/Firefox specifics, and tracks longer than a few
@@ -328,11 +428,20 @@ minutes.
 - Analysis runs on the whole track in one worker pass; there is no streaming/partial analysis.
 - The waveform is accurate to ≈3 ms (128-sample peak buckets), fine for inspection but not
   sample-accurate.
-- No gameplay, hit sounds, multiplayer or cloud storage yet — this phase ends at an editable,
-  exportable chart on the song timeline.
+- Gameplay is a preview, not a calibrated game: there is no audio-offset calibration, no note-speed
+  setting in the UI (the 1.85 s fall duration lives in `lib/game/config.ts`), and no hit sounds.
+  Timing depends on the browser's media clock and output latency, which vary by device.
+- The preview is single-player, local and not persisted: results disappear when you leave the
+  results screen, and nothing is saved after a refresh.
+- Lane keys assume a physical QWERTY keyboard; arrows are provided as a fallback. Touch pads are
+  designed for portrait phones and tablets.
+- Dense charts are drawn on canvas and tested with 900 tiles, but extremely long songs are still
+  loaded whole into memory (there is no streaming).
+- No multiplayer, online rooms, leaderboards, accounts or cloud storage.
 
 ## Phase scope
 
-Phase 2 intentionally excludes the falling-tile gameplay engine, scoring, multiplayer, accounts,
-databases and song libraries. The chart schema is designed so a future gameplay phase can consume
-exported JSON (or the in-memory `Chart`) without changes.
+Phase 3 is the playable falling-tile preview inside Chart Lab. It intentionally excludes
+multiplayer, online rooms, leaderboards, accounts, rewards, external platforms, databases and
+backend services. Gameplay consumes the existing `Chart` in memory; it adds no chart-generation
+logic of its own.

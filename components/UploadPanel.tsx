@@ -90,11 +90,11 @@ export function UploadPanel({ onFile, onSample, loading, error }: UploadPanelPro
       <div className="upload-notes">
         <div>
           <h3>What this build does</h3>
-          <p>Waveform inspection, transport, a real analysis pass (tempo, beats, onsets, energy, bands, accents) and four-lane Easy/Hard chart generation, editing and JSON/CSV export.</p>
+          <p>Waveform inspection, transport, a real analysis pass (tempo, beats, onsets, energy, bands, accents), four-lane Easy/Hard chart generation, editing, JSON/CSV export and a playable falling-tile preview.</p>
         </div>
         <div>
           <h3>What it does not do yet</h3>
-          <p>No falling-tile gameplay, multiplayer or cloud storage — those land in later phases. Nothing is saved after a refresh.</p>
+          <p>No multiplayer, online rooms, leaderboards or accounts, and nothing is saved after a refresh. Gameplay is a local single-player preview.</p>
         </div>
       </div>
     </section>

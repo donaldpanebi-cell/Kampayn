@@ -23,6 +23,8 @@ export interface TransportState {
 export interface TransportControls {
   play: () => void;
   pause: () => void;
+  /** Direct access to the backing media element (gameplay clock). */
+  getElement: () => HTMLAudioElement | null;
   toggle: () => void;
   seek: (time: number) => void;
   restart: () => void;
@@ -31,7 +33,11 @@ export interface TransportControls {
   seekBy: (delta: number) => void;
 }
 
-export function useTransport(src: string | null): [TransportState, TransportControls] {
+export function useTransport(
+  src: string | null,
+  options: { poll?: boolean } = {},
+): [TransportState, TransportControls] {
+  const poll = options.poll ?? true;
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const frameRef = useRef<number | null>(null);
 
@@ -109,9 +115,10 @@ export function useTransport(src: string | null): [TransportState, TransportCont
     };
   }, [src]);
 
-  // Smooth playhead while playing.
+  // Smooth playhead while playing. Disabled while the gameplay preview owns the
+  // audio clock so the editor does not re-render on every animation frame.
   useEffect(() => {
-    if (!playing) return;
+    if (!playing || !poll) return;
     const tick = () => {
       const audio = audioRef.current;
       if (audio) setCurrentTime(audio.currentTime);
@@ -122,7 +129,7 @@ export function useTransport(src: string | null): [TransportState, TransportCont
       if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
       frameRef.current = null;
     };
-  }, [playing]);
+  }, [playing, poll]);
 
   const play = useCallback(() => {
     const audio = audioRef.current;
@@ -197,9 +204,11 @@ export function useTransport(src: string | null): [TransportState, TransportCont
     [playing, currentTime, duration, volume, muted, ready, error],
   );
 
+  const getElement = useCallback(() => audioRef.current, []);
+
   const controls = useMemo<TransportControls>(
-    () => ({ play, pause, toggle, seek, restart, setVolume, toggleMute, seekBy }),
-    [play, pause, toggle, seek, restart, setVolume, toggleMute, seekBy],
+    () => ({ play, pause, getElement, toggle, seek, restart, setVolume, toggleMute, seekBy }),
+    [play, pause, getElement, toggle, seek, restart, setVolume, toggleMute, seekBy],
   );
 
   return [state, controls];

@@ -12,6 +12,7 @@ interface ChartPanelProps {
   chartWorkspace: ChartWorkspace;
   currentTime: number;
   onSeek: (time: number) => void;
+  onPlay: () => void;
 }
 
 const SOURCE_LABELS: Record<ChartEventSource, string> = {
@@ -24,7 +25,7 @@ const SOURCE_LABELS: Record<ChartEventSource, string> = {
   manual: "Manual",
 };
 
-export function ChartPanel({ chartWorkspace, currentTime, onSeek }: ChartPanelProps) {
+export function ChartPanel({ chartWorkspace, currentTime, onSeek, onPlay }: ChartPanelProps) {
   const {
     chart,
     stats,
@@ -97,6 +98,15 @@ export function ChartPanel({ chartWorkspace, currentTime, onSeek }: ChartPanelPr
           </span>
         </div>
         <div className="chart-export">
+          <button
+            type="button"
+            className="button button-primary button-small play-chart-button"
+            onClick={onPlay}
+            disabled={chart.events.length === 0}
+            title="Play this chart in the falling-tile preview"
+          >
+            Play preview
+          </button>
           <button
             type="button"
             className="button button-small"

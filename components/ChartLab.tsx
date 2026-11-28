@@ -5,6 +5,7 @@ import { AnalysisPanel } from "./AnalysisPanel";
 import { BrandHeader } from "./BrandHeader";
 import { ChartControls } from "./ChartControls";
 import { ChartPanel } from "./ChartPanel";
+import { GameplayPreview } from "./GameplayPreview";
 import { DEFAULT_LAYERS, LayerToggles, type LayerState } from "./LayerToggles";
 import { TrackStrip } from "./TrackStrip";
 import { TransportBar } from "./TransportBar";
@@ -14,11 +15,18 @@ import { useChart } from "@/hooks/useChart";
 import { useTransport } from "@/hooks/useTransport";
 import { useWorkspace } from "@/hooks/useWorkspace";
 
+type Mode = "editor" | "game";
+
 export function ChartLab() {
   const workspace = useWorkspace();
   const chartWorkspace = useChart(workspace.track, workspace.analysis.result);
   const [layers, setLayers] = useState<LayerState>(DEFAULT_LAYERS);
-  const [transportState, transportControls] = useTransport(workspace.track?.url ?? null);
+  const [mode, setMode] = useState<Mode>("editor");
+  // The studio playhead does not need per-frame React updates while the
+  // gameplay preview owns the audio clock.
+  const [transportState, transportControls] = useTransport(workspace.track?.url ?? null, {
+    poll: mode === "editor",
+  });
 
   const handleLoad = useCallback(
     (file: File) => {
@@ -27,8 +35,21 @@ export function ChartLab() {
     [workspace],
   );
 
-  // Keyboard transport shortcuts (ignored while typing in a control).
+  const openGameplay = useCallback(() => {
+    transportControls.pause();
+    setMode("game");
+  }, [transportControls]);
+
+  const closeGameplay = useCallback(() => {
+    transportControls.pause();
+    transportControls.seek(0);
+    setMode("editor");
+  }, [transportControls]);
+
+  // Keyboard transport shortcuts (ignored while typing in a control and while
+  // the gameplay preview has its own key handling).
   useEffect(() => {
+    if (mode !== "editor") return;
     const onKeyDown = (event: KeyboardEvent) => {
       const target = event.target as HTMLElement | null;
       if (
@@ -65,7 +86,24 @@ export function ChartLab() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [transportControls, chartWorkspace]);
+  }, [transportControls, chartWorkspace, mode]);
+
+  const canPlay = Boolean(workspace.track && chartWorkspace.chart);
+
+  if (mode === "game" && workspace.track && chartWorkspace.chart) {
+    return (
+      <div className="app-shell is-playing">
+        <GameplayPreview
+          chart={chartWorkspace.chart}
+          songName={workspace.track.name}
+          duration={workspace.track.duration}
+          getAudio={transportControls.getElement}
+          onBuildChart={chartWorkspace.buildChart}
+          onExit={closeGameplay}
+        />
+      </div>
+    );
+  }
 
   return (
     <div className="app-shell">
@@ -145,7 +183,23 @@ export function ChartLab() {
               chartWorkspace={chartWorkspace}
               currentTime={transportState.currentTime}
               onSeek={transportControls.seek}
+              onPlay={openGameplay}
             />
+
+            {canPlay ? (
+              <div className="play-strip">
+                <div>
+                  <h2>Ready to play</h2>
+                  <p className="muted">
+                    The preview uses the chart exactly as it is on the timeline — timestamps, lanes and
+                    any manual edits included.
+                  </p>
+                </div>
+                <button type="button" className="button button-primary" onClick={openGameplay}>
+                  Open gameplay preview
+                </button>
+              </div>
+            ) : null}
 
             <AnalysisPanel analysis={workspace.analysis} duration={workspace.track.duration} />
           </>
@@ -153,8 +207,8 @@ export function ChartLab() {
       </main>
 
       <footer className="app-footer">
-        <span>PANUGO CHART LAB · Phase 2</span>
-        <span>Decoding, analysis and chart generation stay in this browser tab — no uploads, no accounts.</span>
+        <span>PANUGO CHART LAB · Phase 3</span>
+        <span>Decoding, analysis, chart generation and gameplay stay in this browser tab — no uploads, no accounts.</span>
       </footer>
     </div>
   );
