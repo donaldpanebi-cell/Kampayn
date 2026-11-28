@@ -1,0 +1,31 @@
+{
+  "name": "panugo-chart-lab",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Panugo Chart Lab — music analysis & rhythm chart workshop",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "preview": "npx --yes serve out -l 3000",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test:analysis": "tsx scripts/test-analysis.mts",
+    "test:chart": "tsx scripts/test-chart.mts",
+    "test": "npm run test:analysis && npm run test:chart"
+  },
+  "dependencies": {
+    "next": "15.5.4",
+    "react": "19.1.0",
+    "react-dom": "19.1.0"
+  },
+  "devDependencies": {
+    "@eslint/eslintrc": "^3.3.1",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "eslint": "^9.28.0",
+    "eslint-config-next": "15.5.4",
+    "tsx": "^4.19.4",
+    "typescript": "^5.8.3"
+  }
+}
