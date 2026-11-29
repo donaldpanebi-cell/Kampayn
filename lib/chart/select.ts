@@ -28,7 +28,9 @@ export function selectChartCandidates(
   const period = beatPeriod > 0 ? beatPeriod : 0.5;
   const minSpacing = Math.max(0.06, settings.minSpacing);
 
-  const baseRate = easy ? 1.3 : 2.8;
+  // Easy keeps a lower event rate than Hard, but not so low that the player
+  // waits between tiles: roughly one tile per beat instead of one per two.
+  const baseRate = easy ? 2 : 2.8;
   const budget = Math.max(
     2,
     Math.round(duration * baseRate * (0.45 + settings.density * 1.1)),
@@ -36,10 +38,10 @@ export function selectChartCandidates(
 
   // Easier charts need stronger evidence before a tile is placed.
   const threshold = easy
-    ? 0.5 + (1 - settings.accentSensitivity) * 0.28
+    ? 0.44 + (1 - settings.accentSensitivity) * 0.26
     : 0.18 + (1 - settings.accentSensitivity) * 0.3;
 
-  const gapLimit = Math.max(1.1, period * (easy ? 4 : 2.5));
+  const gapLimit = Math.max(1.1, period * (easy ? 2.6 : 2.5));
 
   const eligible = candidates.filter((candidate) =>
     isEligible(candidate, settings, threshold),
@@ -55,7 +57,10 @@ export function selectChartCandidates(
 
   for (const candidate of ranked) {
     if (chosen.length >= budget) break;
-    if (candidate.salience < threshold) break;
+    // `isEligible` has already vetted every candidate. Easy additionally takes
+    // clearly struck off-beat accents that rank below the on-pulse threshold,
+    // which is what gives it movement without extra difficulty.
+    if (!easy && candidate.salience < threshold) break;
     const spacing = spacingFor(candidate, minSpacing);
     if (hasConflict(occupied, candidate.time, spacing)) continue;
     chosen.push(candidate);
@@ -87,15 +92,33 @@ function isEligible(
   }
 
   if (!candidate.onBeat) {
-    // Off-pulse detail is opt-in and, on Easy, must be a clearly strong accent.
+    // Off-pulse detail is opt-in. Easy only takes clearly struck off-beat
+    // accents as a change of pace, because its job is to stay readable, not to
+    // reproduce every syncopation.
     if (settings.offbeatInclusion < 0.18) return false;
-    if (settings.difficulty === "easy" && candidate.accentScore < 0.55) return false;
     if (candidate.accentScore < 0.35) return false;
+    if (settings.difficulty === "easy") {
+      return candidate.accentScore >= 0.62 && candidate.salience >= 0.3;
+    }
     const boost = 0.75 + 0.35 * settings.offbeatInclusion;
     return candidate.salience * boost >= threshold;
   }
 
   return candidate.salience >= threshold;
+}
+
+/**
+ * Easy charts stay mostly on the pulse. A strong off-beat accent is allowed to
+ * fill a long gap so the chart keeps moving without asking for fast lane
+ * changes, which is what makes Easy feel slow rather than easy.
+ */
+function easyOffbeat(settings: ChartSettings, candidate: ChartCandidate): boolean {
+  return (
+    settings.difficulty === "easy" &&
+    settings.offbeatInclusion >= 0.2 &&
+    candidate.accentScore >= 0.62 &&
+    candidate.salience >= 0.3
+  );
 }
 
 function spacingFor(candidate: ChartCandidate, base: number): number {
@@ -141,7 +164,7 @@ function fillGaps(
           (candidate) =>
             candidate.time > low + minSpacing &&
             candidate.time < high - minSpacing * 0.25 &&
-            candidate.onBeat &&
+            (candidate.onBeat || easyOffbeat(settings, candidate)) &&
             !chosenTimes.has(candidate.time) &&
             candidate.salience >= 0.16 &&
             (!isQuietCandidate(candidate) || candidate.accentScore >= 0.7),
@@ -173,7 +196,13 @@ function breakMetronome(
   const sorted = [...chosen].sort((a, b) => a.time - b.time);
   const periodLow = beatPeriod * 0.86;
   const periodHigh = beatPeriod * 1.14;
+  // Easy deliberately remains pulse-led: thinning its beat layer is exactly
+  // what made the mode feel like a slow demonstration, and its lane patterns
+  // already stop it from reading as a metronome.
+  if (settings.difficulty === "easy") return;
+
   const removeEvery = settings.variation > 0.65 ? 2 : 3;
+  const minRun = 6;
   const removals = new Set<ChartCandidate>();
 
   let runStart = 0;
@@ -184,7 +213,7 @@ function breakMetronome(
       sorted[i].time - sorted[i - 1].time <= periodHigh;
     if (continues) continue;
     const runLength = i - runStart;
-    if (runLength >= 6) {
+    if (runLength >= minRun) {
       for (let k = runStart + 2; k < i; k += removeEvery) {
         const candidate = sorted[k];
         if (!candidate.onBeat) continue;

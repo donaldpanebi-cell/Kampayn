@@ -11,7 +11,7 @@ export function BrandHeader() {
         </div>
       </div>
       <div className="topbar-meta">
-        <span className="chip chip-quiet">Phase 3</span>
+        <span className="chip chip-quiet">Phase 4</span>
         <span className="chip chip-live">
           <span className="dot" aria-hidden="true" />
           Browser-local processing

@@ -1,13 +1,9 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { LANE_COLORS, LANE_NAMES } from "@/lib/chart/palette";
 import type { Chart, ChartDifficulty, Lane } from "@/lib/chart/types";
 import { formatClock, formatPercent } from "@/lib/format";
-import {
-  GAMEPLAY_CONFIG,
-  laneForCode,
-} from "@/lib/game/config";
+import { GAMEPLAY_CONFIG, laneForCode } from "@/lib/game/config";
 import {
   countdownFinished,
   countdownNumber,
@@ -16,8 +12,10 @@ import {
 } from "@/lib/game/clock";
 import { drawGame } from "@/lib/game/draw";
 import { emptySnapshot, GameEngine } from "@/lib/game/engine";
+import { buildHoldPlan, type HoldPlan } from "@/lib/game/holds";
+import { findTileAt } from "@/lib/game/hit";
 import { computeLayout, type BoardLayout } from "@/lib/game/layout";
-import type { GameEffect, GameSnapshot, Judgement } from "@/lib/game/types";
+import type { GameEffect, GameSnapshot, GameTile, Judgement } from "@/lib/game/types";
 
 type Phase = "ready" | "countdown" | "playing" | "paused" | "complete";
 
@@ -40,8 +38,12 @@ interface GameResult {
   totalTiles: number;
 }
 
+interface HoldSession {
+  pointerId: number;
+  tile: GameTile;
+}
+
 const DIFFICULTY_LABEL: Record<ChartDifficulty, string> = { easy: "Easy", hard: "Hard" };
-const LANE_ORDER: Lane[] = [0, 1, 2, 3];
 
 export function GameplayPreview({
   chart,
@@ -72,6 +74,7 @@ export function GameplayPreview({
   const countdownStartRef = useRef(0);
   const pausedTimeRef = useRef(0);
   const finishedRef = useRef(false);
+  const holdsRef = useRef<HoldSession[]>([]);
   const progressFillRef = useRef<HTMLSpanElement | null>(null);
   const progressTimeRef = useRef<HTMLSpanElement | null>(null);
 
@@ -85,24 +88,38 @@ export function GameplayPreview({
   }, [chart, onBuildChart, otherDifficulty]);
 
   const options = useMemo<Record<ChartDifficulty, Chart | null>>(
-    () => ({
-      [chart.difficulty]: chart,
-      [otherDifficulty]: alternate,
-    }) as Record<ChartDifficulty, Chart | null>,
+    () =>
+      ({
+        [chart.difficulty]: chart,
+        [otherDifficulty]: alternate,
+      }) as Record<ChartDifficulty, Chart | null>,
     [chart, otherDifficulty, alternate],
   );
 
   const chosenChart = options[picked];
 
-  const pushEffect = useCallback((lane: Lane, judgement: Judgement | null) => {
-    effectIdRef.current += 1;
-    effectsRef.current.push({
-      id: effectIdRef.current,
-      lane,
-      judgement,
-      at: performance.now(),
-    });
-  }, []);
+  const holdCounts = useMemo<Record<ChartDifficulty, number | null>>(() => {
+    const count = (option: Chart | null) =>
+      option ? buildHoldPlan(option, GAMEPLAY_CONFIG).count : null;
+    return {
+      easy: count(options.easy),
+      hard: count(options.hard),
+    };
+  }, [options]);
+
+  const pushEffect = useCallback(
+    (lane: Lane, type: GameEffect["type"], judgement: Judgement | null = null) => {
+      effectIdRef.current += 1;
+      effectsRef.current.push({
+        id: effectIdRef.current,
+        lane,
+        type,
+        judgement,
+        at: performance.now(),
+      });
+    },
+    [],
+  );
 
   const updateProgress = useCallback(
     (songTime: number) => {
@@ -120,6 +137,7 @@ export function GameplayPreview({
     if (!engine || finishedRef.current) return;
     finishedRef.current = true;
     engine.finish();
+    holdsRef.current = [];
     const snapshot = engine.snapshot();
     setHud(snapshot);
     setResult({
@@ -169,13 +187,16 @@ export function GameplayPreview({
         if (warm && typeof warm.catch === "function") warm.catch(() => undefined);
         audio.currentTime = 0;
       }
-      engineRef.current = new GameEngine(source, GAMEPLAY_CONFIG);
+      const plan: HoldPlan = buildHoldPlan(source, GAMEPLAY_CONFIG);
+      const engine = new GameEngine(source, GAMEPLAY_CONFIG, plan);
+      engineRef.current = engine;
       effectsRef.current = [];
+      holdsRef.current = [];
       finishedRef.current = false;
       pausedTimeRef.current = 0;
       setError(null);
       setResult(null);
-      setHud(engineRef.current.snapshot());
+      setHud(engine.snapshot());
       updateProgress(0);
       countdownStartRef.current = performance.now();
       setPhase("countdown");
@@ -214,26 +235,106 @@ export function GameplayPreview({
 
   const exit = useCallback(() => {
     getAudio()?.pause();
+    holdsRef.current = [];
     onExit();
   }, [getAudio, onExit]);
 
+  /** Shared reporting for a press result, so taps and holds stay consistent. */
+  const reportPress = useCallback(
+    (engine: GameEngine, result: ReturnType<GameEngine["pressTile"]>) => {
+      for (const tile of result.missed) pushEffect(tile.lane, "miss", "miss");
+      for (const tile of result.completed) {
+        pushEffect(tile.lane, "hold", tile.judgement);
+      }
+      if (result.hit && result.judgement && result.tile) {
+        pushEffect(
+          result.tile.lane,
+          result.holdStarted ? "press" : "hit",
+          result.judgement,
+        );
+      }
+      if (result.hit || result.missed.length > 0 || result.completed.length > 0) {
+        setHud(engine.snapshot());
+      }
+    },
+    [pushEffect],
+  );
+
+  const releaseHold = useCallback(
+    (pointerId: number) => {
+      const engine = engineRef.current;
+      const index = holdsRef.current.findIndex((session) => session.pointerId === pointerId);
+      if (index < 0) return;
+      const [session] = holdsRef.current.splice(index, 1);
+      if (!engine) return;
+      const audio = getAudio();
+      const atTime = audio ? audio.currentTime : engine.songTime;
+      const outcome = engine.release(session.tile, atTime);
+      if (!outcome) return;
+      pushEffect(
+        session.tile.lane,
+        outcome.judgement === "miss" ? "miss" : "hold",
+        outcome.judgement,
+      );
+      setHud(engine.snapshot());
+    },
+    [getAudio, pushEffect],
+  );
+
+  const handlePointerDown = useCallback(
+    (event: React.PointerEvent<HTMLCanvasElement>) => {
+      if (phaseRef.current !== "playing") return;
+      if (event.button !== undefined && event.button > 0) return;
+      const engine = engineRef.current;
+      const canvas = canvasRef.current;
+      const layout = layoutRef.current;
+      const audio = getAudio();
+      if (!engine || !canvas || !layout || !audio) return;
+
+      event.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const x = event.clientX - rect.left;
+      const y = event.clientY - rect.top;
+      const songTime = audio.currentTime;
+      const tile = findTileAt(engine, layout, x, y, songTime, GAMEPLAY_CONFIG);
+      if (!tile) return;
+
+      if (holdsRef.current.some((session) => session.pointerId === event.pointerId)) return;
+      const result = engine.pressTile(tile, songTime);
+      reportPress(engine, result);
+      if (result.holdStarted && result.tile) {
+        holdsRef.current.push({ pointerId: event.pointerId, tile: result.tile });
+        try {
+          canvas.setPointerCapture(event.pointerId);
+        } catch {
+          /* capture is a nicety; pointerup on the canvas still resolves the hold */
+        }
+      }
+    },
+    [getAudio, reportPress],
+  );
+
+  const handlePointerUp = useCallback(
+    (event: React.PointerEvent<HTMLCanvasElement>) => {
+      releaseHold(event.pointerId);
+      const canvas = canvasRef.current;
+      if (canvas && canvas.hasPointerCapture(event.pointerId)) {
+        canvas.releasePointerCapture(event.pointerId);
+      }
+    },
+    [releaseHold],
+  );
+
+  /** Optional desktop fallback: lane keys, only when nothing is being held. */
   const handleLane = useCallback(
     (lane: Lane) => {
       const engine = engineRef.current;
       const audio = getAudio();
       if (!engine || !audio || phaseRef.current !== "playing") return;
-      pushEffect(lane, null);
-      const press = engine.press(lane, audio.currentTime);
-      if (press.missed.length > 0) {
-        for (const tile of press.missed) pushEffect(tile.lane, "miss");
-        setHud(engine.snapshot());
-      }
-      if (press.hit && press.judgement) {
-        pushEffect(lane, press.judgement);
-        setHud(engine.snapshot());
-      }
+      const result = engine.press(lane, audio.currentTime);
+      reportPress(engine, result);
     },
-    [getAudio, pushEffect],
+    [getAudio, reportPress],
   );
 
   // Game loop. Runs only while counting in or playing, and is fully cancelled
@@ -285,11 +386,14 @@ export function GameplayPreview({
       } else if (current === "playing") {
         const audio = getAudio();
         songTime = audio ? audio.currentTime : engine.songTime;
-        const missed = engine.advance(songTime);
+        const { missed, completed } = engine.tick(songTime);
         if (missed.length > 0) {
-          for (const tile of missed) pushEffect(tile.lane, "miss");
-          setHud(engine.snapshot());
+          for (const tile of missed) pushEffect(tile.lane, "miss", "miss");
         }
+        if (completed.length > 0) {
+          for (const tile of completed) pushEffect(tile.lane, "hold", tile.judgement);
+        }
+        if (missed.length > 0 || completed.length > 0) setHud(engine.snapshot());
         updateProgress(songTime);
         if (songCompleted(songTime, duration, GAMEPLAY_CONFIG.completionTail)) {
           finishGame();
@@ -297,11 +401,15 @@ export function GameplayPreview({
         }
       }
 
-      const oldest = now - Math.max(
-        GAMEPLAY_CONFIG.effects.judgementMs,
-        GAMEPLAY_CONFIG.effects.laneFlashMs,
-        GAMEPLAY_CONFIG.effects.missMs,
-      );
+      const oldest =
+        now -
+        Math.max(
+          GAMEPLAY_CONFIG.effects.judgementMs,
+          GAMEPLAY_CONFIG.effects.hitMs,
+          GAMEPLAY_CONFIG.effects.laneFlashMs,
+          GAMEPLAY_CONFIG.effects.missMs,
+          GAMEPLAY_CONFIG.effects.holdMs,
+        );
       if (effectsRef.current.some((effect) => effect.at < oldest)) {
         effectsRef.current = effectsRef.current.filter((effect) => effect.at >= oldest);
       }
@@ -326,17 +434,12 @@ export function GameplayPreview({
     };
   }, [phase, beginPlaying, finishGame, getAudio, duration, pushEffect, updateProgress]);
 
-  // Keyboard lane input.
+  // Keyboard fallback + pause shortcut. No key labels are shown in the HUD.
   useEffect(() => {
     if (phase !== "playing") return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.repeat) return;
-      if (event.code === "Escape") {
-        event.preventDefault();
-        pause();
-        return;
-      }
-      if (event.code === "Space") {
+      if (event.code === "Escape" || event.code === "Space") {
         event.preventDefault();
         pause();
         return;
@@ -378,11 +481,11 @@ export function GameplayPreview({
       <div className="game-view game-ready-view">
         <GameTopbar onExit={exit} label="Gameplay preview" />
         <div className="game-ready-card">
-          <p className="game-eyebrow">Falling-tile preview</p>
+          <p className="game-eyebrow">Falling-tile playfield</p>
           <h1 className="game-song-title">{songName}</h1>
           <p className="game-ready-copy muted">
-            Four lanes, actual chart tiles, driven by the song clock. Hit each tile as it crosses the
-            line.
+            Tap the tiles themselves as they reach the line. Long glowing tiles are holds — keep
+            your finger down until the tail reaches the line.
           </p>
 
           <dl className="game-ready-meta">
@@ -395,11 +498,8 @@ export function GameplayPreview({
               <dd>{chosenChart ? chosenChart.events.length.toLocaleString() : "—"}</dd>
             </div>
             <div>
-              <dt>Timing</dt>
-              <dd>
-                Perfect ±{Math.round(GAMEPLAY_CONFIG.perfectWindow * 1000)} ms · Good ±
-                {Math.round(GAMEPLAY_CONFIG.goodWindow * 1000)} ms
-              </dd>
+              <dt>Hold tiles</dt>
+              <dd>{chosenChart ? (holdCounts[picked] ?? 0) : "—"}</dd>
             </div>
           </dl>
 
@@ -418,7 +518,9 @@ export function GameplayPreview({
                 >
                   <span className="game-difficulty-name">{DIFFICULTY_LABEL[difficulty]}</span>
                   <span className="game-difficulty-count">
-                    {option ? `${option.events.length.toLocaleString()} tiles` : "Not available"}
+                    {option
+                      ? `${option.events.length.toLocaleString()} tiles · ${holdCounts[difficulty] ?? 0} holds`
+                      : "Not available"}
                   </span>
                   <span className="game-difficulty-note">
                     {difficulty === chart.difficulty && option === chart
@@ -430,22 +532,28 @@ export function GameplayPreview({
             })}
           </div>
 
-          <div className="game-controls-legend">
-            <span className="legend-title">Lane controls</span>
-            <div className="legend-lanes">
-              {LANE_ORDER.map((lane) => (
-                <span key={lane} className="legend-lane" style={{ borderColor: LANE_COLORS[lane] }}>
-                  <span className="legend-key" style={{ color: LANE_COLORS[lane] }}>
-                    {GAMEPLAY_CONFIG.lanes[lane].label}
-                  </span>
-                  <span className="legend-lane-name">{LANE_NAMES[lane].split(" · ")[0]}</span>
-                </span>
-              ))}
+          <div className="game-how-to">
+            <div className="game-how-item">
+              <span className="game-how-title">Tap the tile</span>
+              <span className="muted">
+                Touch or click anywhere inside a falling tile. No pads, no lane keys.
+              </span>
             </div>
-            <p className="muted legend-hint">
-              D F J K or the arrow keys. On touch screens, tap the four pads under the playfield.
-              Esc pauses.
-            </p>
+            <div className="game-how-item">
+              <span className="game-how-title">Hold the long tile</span>
+              <span className="muted">
+                The progress rail fills while you hold. Letting go early keeps only part of the
+                points.
+              </span>
+            </div>
+            <div className="game-how-item">
+              <span className="game-how-title">Timing</span>
+              <span className="muted">
+                Perfect ±{Math.round(GAMEPLAY_CONFIG.timing.perfect * 1000)} ms · Good ±
+                {Math.round(GAMEPLAY_CONFIG.timing.good * 1000)} ms · early taps up to{" "}
+                {Math.round(GAMEPLAY_CONFIG.timing.early * 1000)} ms before the line score less.
+              </span>
+            </div>
           </div>
 
           {chosenChart && chosenChart.events.length === 0 ? (
@@ -489,8 +597,22 @@ export function GameplayPreview({
           <div className="results-grid">
             <ResultStat label="Perfect" value={String(snapshot.counts.perfect)} tone="perfect" />
             <ResultStat label="Good" value={String(snapshot.counts.good)} tone="good" />
+            <ResultStat
+              label="Early"
+              value={String(snapshot.counts.early)}
+              tone={snapshot.counts.early > 0 ? "good" : undefined}
+            />
+            <ResultStat
+              label="Late"
+              value={String(snapshot.counts.late)}
+              tone={snapshot.counts.late > 0 ? "good" : undefined}
+            />
             <ResultStat label="Miss" value={String(snapshot.counts.miss)} tone="miss" />
             <ResultStat label="Max combo" value={`${snapshot.maxCombo}×`} />
+            <ResultStat
+              label="Holds"
+              value={`${snapshot.holdsCompleted}/${snapshot.holds}`}
+            />
             <ResultStat label="Difficulty" value={DIFFICULTY_LABEL[result.difficulty]} />
             <ResultStat label="Song" value={formatClock(result.duration)} />
             <ResultStat label="Chart events" value={String(result.totalTiles)} />
@@ -507,7 +629,7 @@ export function GameplayPreview({
           </div>
           <p className="muted results-note">
             {result.songName} · {DIFFICULTY_LABEL[result.difficulty]} chart · scored from{" "}
-            {result.totalTiles} real chart tiles.
+            {result.totalTiles} real chart tiles ({snapshot.holds} holds).
           </p>
         </div>
       </div>
@@ -527,23 +649,23 @@ export function GameplayPreview({
             <span>Exit</span>
           </button>
           <div className="hud-song-text">
-            <span className="hud-label">Now playing</span>
             <span className="hud-song-name">{songName}</span>
+            <span className="hud-label">Tap the tiles</span>
           </div>
           <span className={`difficulty-badge difficulty-${activeDifficulty}`}>
             {DIFFICULTY_LABEL[activeDifficulty]}
           </span>
         </div>
 
-        <div className="hud-block hud-score">
+        <div className="hud-block">
           <span className="hud-label">Score</span>
           <span className="hud-value">{hud.score.toLocaleString()}</span>
         </div>
         <div className="hud-block">
-          <span className="hud-label">Accuracy</span>
+          <span className="hud-label">Acc</span>
           <span className="hud-value">{formatPercent(hud.accuracy, 1)}</span>
         </div>
-        <div className="hud-block">
+        <div className="hud-block hud-block-miss">
           <span className="hud-label">Miss</span>
           <span className={`hud-value${hud.counts.miss > 0 ? " is-warn" : ""}`}>{hud.counts.miss}</span>
         </div>
@@ -573,10 +695,15 @@ export function GameplayPreview({
           ref={canvasRef}
           className="game-canvas"
           role="img"
-          aria-label="Four-lane falling tile playfield"
+          aria-label="Four-lane playfield. Tap the falling tiles; hold the long glowing tiles."
+          onPointerDown={handlePointerDown}
+          onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
+          onLostPointerCapture={handlePointerUp}
+          onContextMenu={(event) => event.preventDefault()}
         />
 
-        {hud.combo > 0 ? (
+        {hud.combo > 1 ? (
           <div className="combo-readout" aria-live="off">
             <span
               key={hud.combo}
@@ -605,8 +732,9 @@ export function GameplayPreview({
             <div className="game-overlay-card">
               <h2>Paused</h2>
               <p className="muted">
-                Audio and tiles are frozen at <span className="mono">{formatClock(pausedAt, true)}</span>.
-                Nothing is judged while paused.
+                Audio, tiles and hold progress are frozen at{" "}
+                <span className="mono">{formatClock(pausedAt, true)}</span>. Nothing is judged while
+                paused.
               </p>
               <div className="game-overlay-actions">
                 <button type="button" className="button button-primary" onClick={resume}>
@@ -619,30 +747,10 @@ export function GameplayPreview({
                   Exit to editor
                 </button>
               </div>
-              <p className="muted game-overlay-hint">Space or Enter resumes · Esc pauses</p>
+              <p className="muted game-overlay-hint">Space or Enter resumes</p>
             </div>
           </div>
         ) : null}
-      </div>
-
-      <div className="lane-pads" role="group" aria-label="Lane controls">
-        {LANE_ORDER.map((lane) => (
-          <button
-            key={lane}
-            type="button"
-            className="lane-pad"
-            style={{ ["--lane-color" as string]: LANE_COLORS[lane] }}
-            onPointerDown={(event) => {
-              event.preventDefault();
-              handleLane(lane);
-            }}
-            onContextMenu={(event) => event.preventDefault()}
-            aria-label={`Lane ${lane + 1} (${GAMEPLAY_CONFIG.lanes[lane].label})`}
-          >
-            <span className="lane-pad-key">{GAMEPLAY_CONFIG.lanes[lane].label}</span>
-            <span className="lane-pad-name">{LANE_NAMES[lane].split(" · ")[1]}</span>
-          </button>
-        ))}
       </div>
     </div>
   );

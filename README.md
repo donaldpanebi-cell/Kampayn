@@ -16,6 +16,10 @@ Phase 3 makes those charts playable: a four-lane falling-tile preview driven by 
 with timing windows, judgements, scoring, combos, pause/restart and a results screen. It consumes
 the chart exactly as generated or edited — it never invents events.
 
+Phase 4 turns that preview into a rhythm game: a tall, immersive playfield with long tiles, direct
+tile tapping (no lane pads or key labels), graded early hits, sustained hold notes and an Easy chart
+that keeps the pulse instead of thinning it into a slow demonstration.
+
 Everything runs in the browser. Audio and charts never leave the tab — no backend, no account, no
 API key, no paid service.
 
@@ -37,7 +41,7 @@ npm run lint           # eslint
 npm run test           # both suites below
 npm run test:analysis  # Phase 1 pipeline checks + sample generation
 npm run test:chart     # Phase 2 generator/editor/export checks
-npm run test:gameplay  # Phase 3 engine: timing, judgements, scoring, restart, completion
+npm run test:gameplay  # Phase 4 rhythm gameplay: input, timing grades, holds, pacing, geometry
 ```
 
 Node 20+ is required (developed on Node 24).
@@ -89,19 +93,24 @@ The bundled sample WAV is served as a static asset like any other file.
   difficulty.
 - Export JSON (full chart document) and CSV (one row per event). Audio is never exported.
 
-### Gameplay preview (Phase 3)
+### Rhythm gameplay (Phase 4)
 
 - **Open gameplay preview** from the chart panel or the strip below it. The game uses the current
   chart — timestamps, lanes and manual edits included.
-- Four vertical lanes, tiles falling to a fixed hit line, lane-coloured pads, a live score,
-  accuracy, miss count, combo, difficulty, song progress, pause and exit.
-- Ready screen shows the song, duration, both Easy and Hard tile counts, timing windows and the
-  control legend. Start begins a 3-second countdown; sound begins when the countdown reaches zero.
-- Keyboard `D F J K` or the arrow keys; four large touch pads on phones/tablets. `Esc` pauses,
-  `Space` pauses/resumes.
-- Pause freezes audio, tiles and judgement processing. Restart resets score, combo, consumed tiles
-  and playback position. Results appear only when the song ends, with Perfect/Good/Miss counts, max
-  combo, accuracy, difficulty, duration and chart size.
+- Four tall lanes with thin separators, the hit line at ~66% of the playfield and long bar tiles
+  (about 26% of the approach area). The board is capped at 560 px and centred on desktop.
+- **Tap the tiles themselves.** Touch or click anywhere inside a falling tile; there are no lane
+  pads and no key letters on screen. A tap is judged by the tile's timestamp and the audio clock.
+- **Hold tiles** are visibly longer, with a rail that fills while you keep contact. Hold for the
+  end of the note to keep the full bonus; release early and you keep only part of it.
+- Ready screen shows the song, duration, Easy/Hard tile and hold counts, the timing grades and a
+  three-line “how to play”. Start begins a 3-second countdown; sound starts at zero.
+- HUD keeps only the essentials: exit, song, difficulty, score, accuracy, misses, pause, restart.
+  Combo and all judgements are drawn in the playfield.
+- Pause freezes audio, tiles, judgements and hold progress (an active hold resumes exactly where
+  it was). Restart resets score, combo, holds and playback position. Results appear only when the
+  song ends, with Perfect/Good/Early/Late/Miss counts, max combo, holds completed, accuracy,
+  difficulty, duration and chart size.
 
 ## Architecture
 
@@ -144,16 +153,18 @@ lib/chart/
   export.ts                  JSON + CSV serialization
   palette.ts                 shared lane colours/names
 lib/game/
-  config.ts                  fall duration, hit windows, scores, countdown, lane keys, dimensions
-  types.ts                   tiles, judgements, snapshots, effects, press results
+  config.ts                  fall duration, timing grades, scores, hold rules, dimensions, lane keys
+  types.ts                   tiles, judgements, snapshots, effects, press and hold results
   clock.ts                   countdown helpers and song-completion check
-  layout.ts                  board geometry + time-to-position projection
-  engine.ts                  framework-free judgement/score/combo/miss state machine
-  draw.ts                    canvas renderer (lanes, hit line, tiles, feedback, countdown)
+  layout.ts                  board geometry, tile lengths + time-to-position projection
+  engine.ts                  framework-free judgement/score/combo/miss/hold state machine
+  holds.ts                   deterministic hold-note transformation of chart events
+  hit.ts                     direct tile hit testing against the drawn geometry
+  draw.ts                    canvas renderer (lanes, hit line, long tiles, holds, feedback)
 workers/analysis.worker.ts   worker entry: owns the signal, runs the pipeline
 scripts/test-analysis.mts    Phase 1 headless checks + sample generation
 scripts/test-chart.mts       Phase 2 headless checks (selection, lanes, edits, exports)
-scripts/test-gameplay.mts    Phase 3 headless checks (timing, judgements, scoring, flow)
+scripts/test-gameplay.mts    Phase 4 headless checks (input, grades, holds, pacing, geometry)
 ```
 
 React components never contain generation or gameplay logic. `lib/chart/*` and `lib/game/*` are
@@ -215,18 +226,21 @@ Easy and Hard use different presets, selection thresholds, spacing and lane beha
 
 | | Easy | Hard |
 | --- | --- | --- |
-| Density | 42 % | 72 % |
-| Minimum gap | 300 ms | 120 ms |
-| Accent sensitivity | 50 % | 68 % |
-| Off-beat detail | 12 % | 80 % |
-| Variation | 45 % | 80 % |
-| Pulse focus | 80 % | 30 % |
-| Event budget | 1.3 events/s × density scale | 2.8 events/s × density scale |
-| Off-beat eligibility | strong accents only | most measured secondary accents |
+| Density | 52 % | 72 % |
+| Minimum gap | 220 ms | 120 ms |
+| Accent sensitivity | 66 % | 68 % |
+| Off-beat detail | 30 % | 80 % |
+| Variation | 50 % | 80 % |
+| Pulse focus | 72 % | 30 % |
+| Event budget | 2.0 events/s × density scale | 2.8 events/s × density scale |
+| Beat layer | kept intact (no metronome thinning) | long runs thinned |
+| Off-beat eligibility | clear accents only (≥ 0.62) | most measured secondary accents |
 
-On the bundled 16 s sample (seed 7) this produces **16 Easy tiles / 60 per minute, all on the
-tracked pulse**, versus **49 Hard tiles / 184 per minute, 47 % on-beat, 26 off-beat, lanes
-13/14/12/10**. Hard is not an Easy chart with a different label.
+Phase 4 re-tuned Easy only. On the test groove used by `test:gameplay`, Easy went from **37 to 61
+tiles** (122 tiles/min, one tile every 0.48 s) while Hard is **byte-identical to Phase 3 at 104
+tiles** (208 tiles/min, 45 off-beat tiles) — Easy keeps the pulse and adds a few clear syncopations
+instead of thinning its own beat layer into a slow demonstration. Hard's selection rules, spacing
+and lane behaviour were not touched.
 
 ## Chart format
 
@@ -312,52 +326,82 @@ The game never accumulates its own time. While playing, `songTime` is read from 
 
 ```
 progress = 1 - (targetTime - songTime) / fallDuration
-centreY  = hitLineY - (1 - progress) * travel
+bottomY  = progress * fieldHeight        // the leading edge of the tile
 ```
 
-At `songTime === targetTime` the progress is 1 and the tile centre is exactly on the hit line,
-independent of frame rate, pauses or seeks. A tile becomes visible `fallDuration` (1.85 s) before
-its timestamp. Countdown and game start share one handover: the countdown uses the high-resolution
-clock, then at zero the audio restarts at 0 and the audio clock becomes authoritative. Pre-roll
-tiles are drawn at negative song time, so they are already in flight when the music begins.
+At `songTime === targetTime` the leading edge is exactly on the hit line, independent of frame rate,
+pauses or seeks. The hit line sits at `hitLineRatio` (0.66) of the playfield, so there is a long
+approach above it and room for hit effects below. A tile becomes visible `fallDuration` (1.85 s)
+before its timestamp. Countdown and game start share one handover: the countdown uses the
+high-resolution clock, then at zero the audio restarts at 0 and the audio clock becomes
+authoritative. Pre-roll tiles are drawn at negative song time, so they are already in flight when
+the music begins.
+
+Normal tiles are long bars — `normalTileRatio` (26%) of the approach height — but their *length is
+presentation only*: every tile is judged from its timestamp. Hold tiles are drawn as
+`duration × pixels-per-second`, so their body shows how much longer the player must keep contact.
 
 Pausing pauses the audio and cancels the animation loop, leaving the last drawn frame frozen.
 Resuming seeks the audio back to that frozen song time and restarts the loop; the engine holds the
-judgement state, so nothing is counted twice.
+judgement and hold state, so nothing is counted twice.
 
-### Input, judgements and misses
+### Direct tile input
 
-`GameEngine` (in `lib/game/engine.ts`) copies the chart events into time-sorted tiles and keeps a
-per-lane index. A lane press only looks at unjudged tiles in that lane, chooses the nearest one
-inside the Good window, and consumes it; the same tile can never be hit twice, and a press in the
-wrong lane does nothing. Tiles that pass `target + goodWindow` are registered as misses exactly
-once, even if the miss happens inside a press rather than an animation frame.
+There are no lane pads and no key letters. `lib/game/hit.ts` converts a pointer position into board
+space, projects each visible tile with the same geometry the renderer uses, and returns the tile
+under the finger. When tiles overlap, the one closest to its target time wins. One pointer down
+resolves at most one tile, a resolved tile leaves the candidate list immediately, and each pointer
+id can only open one hold at a time. `touch-action: none`, pointer capture and a prevented context
+menu keep the canvas from scrolling, zooming or double-firing during play. Keyboard lane input
+still exists as an invisible desktop fallback; it is never shown as the control scheme.
 
-`lib/game/config.ts` centralises the rules:
+### Timing grades, holds and scoring
+
+`lib/game/config.ts` centralises every rule:
 
 | Rule | Default |
 | --- | --- |
 | Fall duration | 1.85 s |
-| Perfect window | ±50 ms, 100 points |
-| Good window | ±100 ms, 60 points |
-| Miss | outside Good, 0 points, breaks combo |
+| Perfect | ±50 ms → 100 points |
+| Good | ±100 ms → 60 points |
+| Early | 100–260 ms early → 30 points |
+| Late | 100–160 ms late → 22 points |
+| Outside the window | no hit; the tile is then missed |
+| Miss | 0 points, breaks combo |
+| Hold duration | 0.7 / 1.0 / 1.4 s, 1.0 s most common |
+| Hold bonus | 100 points, scaled by completion |
 | Countdown | 3 s |
-| Lanes | `D`/`←`, `F`/`↓`, `J`/`↑`, `K`/`→` |
 
-Score is the sum of judgement values. Accuracy is `earned points / (judged tiles × 100)` from the
-actual judgements. A miss resets the current combo; `maxCombo` is kept.
+Early hits are allowed as soon as the tile is visible in the field, so a tile can be tapped before
+it reaches the line — but a tap far from the timestamp is graded *Early* and worth much less than a
+Perfect one. A tile only becomes a miss after its Late window closes.
+
+**Hold notes** are a deliberate chart transformation, not detected sustain: `lib/game/holds.ts`
+extends a seeded ~7% of suitable events (on the pulse, with real strength, clear of any other tile
+in the same lane for the whole hold, at least 2.4 s from the previous hold). The underlying event
+timestamp is never changed. The press is graded like a normal tile; the hold then resolves from song
+time. Holding to the end awards the press grade plus the full bonus. Releasing between 35% and 92%
+keeps the press grade but scales the bonus and lowers accuracy; releasing below 35% counts as a
+miss, breaks the combo and gives a small consolation score. Holds resolve exactly once.
+
+Score is the sum of awarded points. Accuracy is `earned / possible` over the tiles judged so far,
+with a hold worth `perfect + bonus`; that keeps partial holds from inflating or deflating the
+percentage. A miss resets the current combo; `maxCombo` is kept.
 
 ### Rendering and lifecycle
 
 The playfield is one `<canvas>` painted by a single `requestAnimationFrame` loop. Only tiles inside
-the fall window and unjudged tiles are drawn; the loop stops when paused, complete, exited or
+the approach window and unjudged tiles are drawn; the loop stops when paused, complete, exited or
 unmounted. React state changes only when a judgement changes the HUD, so dense Hard charts do not
 re-render the tree per frame. Progress and the song clock are written straight to DOM nodes.
+Effects are timestamped entries in a ref, culled once older than the longest effect lifetime, and
+drawn as an expanding ring, a short light column and a single judgement caption below the line —
+never large text over upcoming tiles.
 
 Completion is driven by the audio: the element's `ended` event (or the song clock reaching the
-duration) finishes the run and sweeps any unjudged tiles. Hitting the last tile does not end the
-song early. Restarting constructs a new engine from the same chart object, so timestamps and lanes
-are never altered.
+duration) finishes the run and sweeps any unjudged tiles and unfinished holds. Hitting the last tile
+does not end the song early. Restarting constructs a new engine from the same chart object, so
+timestamps and lanes are never altered.
 
 ## Editing
 
@@ -382,12 +426,15 @@ Keyboard: `Delete`/`Backspace` removes the selected tile, `Ctrl/⌘ + Z` undoes 
   accents preserved, determinism, density/spacing/off-beat settings, distinct Easy/Hard charts,
   add/delete/lane/nudge edits and refusals, undo snapshots, statistics arithmetic, density buckets,
   JSON schema and CSV rows/values.
-- `npm run test:gameplay` — **29/29 checks**: spawn timing and window selection, position
-  projection, exact hit-line synchronisation at several fall durations, perfect/good/miss
-  judgements, wrong-lane refusal, duplicate-hit prevention, one-shot miss detection, combo growth
-  and break, score and accuracy arithmetic, restart reset, pause/resume and backward-clock safety,
-  countdown handover, completion rules, 40 ms-spaced events, a 900-tile dense chart, Easy/Hard charts
-  from a real analysis pass, unchanged lanes/timestamps, edited-chart compatibility and lane mapping.
+- `npm run test:gameplay` — **48/48 checks**: hit-line placement and tile proportions at
+  360/390/430 px and desktop, hold-length scaling, spawn/visibility, exact hit-line sync at several
+  fall speeds, the timing grade model, direct tile hit testing (tap, early tap, empty space, wrong
+  lane, tile not yet visible), perfect/good/early/late scoring, refusal outside the window,
+  duplicate prevention, score/combo/accuracy arithmetic, miss timing, hold initiation, progress
+  from song time, full completion, early release, dropped hold, duplicate-reward protection,
+  pause/resume, restart, hold-generation constraints (determinism, frequency, spacing, lane
+  collisions), Easy/Hard pacing (Easy 61 vs Hard 104 tiles on the test groove, Hard identical to
+  Phase 3), a 900-tile chart, edited-chart compatibility and the keyboard fallback.
 - `npm run typecheck`, `npm run lint`, `npm run build` — all clean; the static export includes the
   worker chunk.
 - Browser pass (Chromium, production-like dev server): loaded the sample, analysed it, generated
@@ -397,6 +444,17 @@ Keyboard: `Delete`/`Backspace` removes the selected tile, `Ctrl/⌘ + Z` undoes 
   advancing, exported JSON and CSV and validated the downloaded files, switched density and
   regenerated (49 → 28 tiles), and checked a 390 px viewport for horizontal overflow (none).
   Zero console errors.
+- Phase 4 browser pass (Chromium, dev server, 1280×900): loaded the sample, analysed it
+  (120.1 BPM, 31 beats, 23 candidates), generated the Hard chart (49 tiles, 183.8/min — unchanged
+  from Phase 3) and opened the playfield. The ready screen reported 49 tiles and 2 holds with no
+  lane pads and no key letters. Direct tile clicks plus one real press-and-hold scored 1,466 points
+  (1 perfect, 20 good, 3 late, 25 misses, max combo 10×, holds 1/2), with hit rings, lane glows,
+  judgement captions and miss flashes visible. A dedicated hold run scored 200 points for one
+  completed hold (perfect press + full bonus) while the body and progress rail visibly drained.
+  Pause froze the clock at 0:02.0 for 1.2 s and Resume continued to 0:03.6; reaching the end of the
+  track produced the results screen with 49/49 judged. At 360×800, 390×844 and 430×932 there was no
+  horizontal overflow and no page scrolling, with 90/98/108 px lanes, 76×139 / 82×147 / 90×169 px
+  tiles, the hit line at 66% and a 47–72 px HUD. No console errors.
 - Phase 3 browser pass (Chromium, dev server): opened the gameplay preview from the Hard chart,
   saw both Easy (16) and Hard (49) tile counts on the ready screen, counted in and played; pressed
   D/F/J/K and the touch pads, scoring 2,380 with 16 perfect, 13 good and 20 misses over 49 judged
@@ -409,8 +467,10 @@ Keyboard: `Delete`/`Backspace` removes the selected tile, `Ctrl/⌘ + Z` undoes 
   scored 760 points. No console errors.
 
 Not tested: real commercial music (no licensed audio in the repo), MP3/OGG/FLAC decode on every
-browser (delegated to the browser decoder), Safari/Firefox specifics, and tracks longer than a few
-minutes.
+browser (delegated to the browser decoder), Safari/Firefox specifics, tracks longer than a few
+minutes, and physical multi-touch on a real phone — the mobile checks used emulated viewports with
+mouse input, so finger latency and gesture behaviour are reasoned from `touch-action`/pointer
+handling rather than measured on hardware.
 
 ## Known limitations
 
@@ -428,20 +488,31 @@ minutes.
 - Analysis runs on the whole track in one worker pass; there is no streaming/partial analysis.
 - The waveform is accurate to ≈3 ms (128-sample peak buckets), fine for inspection but not
   sample-accurate.
-- Gameplay is a preview, not a calibrated game: there is no audio-offset calibration, no note-speed
-  setting in the UI (the 1.85 s fall duration lives in `lib/game/config.ts`), and no hit sounds.
-  Timing depends on the browser's media clock and output latency, which vary by device.
+- Gameplay is still not calibrated: there is no audio-offset setting, no note-speed control in the
+  UI (fall duration, hit-line position and tile proportions live in `lib/game/config.ts`) and no hit
+  sounds. Timing depends on the browser's media clock and output latency, which vary by device.
+- Hold notes are a **chart transformation, not detected sustain**. Phase 1 measures onsets, so the
+  hold length is chosen from a seeded, conservative share of strong on-beat events; it is not the
+  real length of the instrument's note.
+- Holds auto-complete at their end while the finger is still down; there is no extra release-window
+  bonus. Releasing during a pause resolves the hold at the frozen song time.
+- Direct input is tuned for a single finger per note. Multi-touch works (each pointer can hold its
+  own tile) but there is no dedicated chord/hand-position assist.
 - The preview is single-player, local and not persisted: results disappear when you leave the
   results screen, and nothing is saved after a refresh.
-- Lane keys assume a physical QWERTY keyboard; arrows are provided as a fallback. Touch pads are
-  designed for portrait phones and tablets.
+- The invisible desktop fallback (D/F/J/K and arrows) assumes a physical QWERTY keyboard and is not
+  advertised in the UI; every control that is shown is direct tile tapping.
+- Easy/Hard were tuned and checked on synthesised test grooves and the bundled 16 s sample, not on a
+  library of real songs; the sliders and manual edits remain the escape hatch.
 - Dense charts are drawn on canvas and tested with 900 tiles, but extremely long songs are still
   loaded whole into memory (there is no streaming).
 - No multiplayer, online rooms, leaderboards, accounts or cloud storage.
 
 ## Phase scope
 
-Phase 3 is the playable falling-tile preview inside Chart Lab. It intentionally excludes
+Phase 4 is the rhythm-gameplay overhaul of the Chart Lab preview: a tall direct-input playfield,
+long tiles, graded early hits, hold notes and retuned Easy pacing. It intentionally excludes
 multiplayer, online rooms, leaderboards, accounts, rewards, external platforms, databases and
-backend services. Gameplay consumes the existing `Chart` in memory; it adds no chart-generation
-logic of its own.
+backend services. Gameplay still consumes the existing `Chart` in memory and adds no synthetic
+events; the only chart-level change is the deterministic, opt-in hold plan, which the editor and
+exporters never see.

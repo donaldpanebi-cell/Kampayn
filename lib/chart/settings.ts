@@ -6,12 +6,12 @@ import type { ChartDifficulty, ChartSettings } from "./types";
  */
 const PRESETS: Record<ChartDifficulty, Omit<ChartSettings, "difficulty" | "seed">> = {
   easy: {
-    density: 0.42,
-    minSpacing: 0.3,
-    accentSensitivity: 0.5,
-    offbeatInclusion: 0.12,
-    variation: 0.45,
-    beatPriority: 0.8,
+    density: 0.52,
+    minSpacing: 0.22,
+    accentSensitivity: 0.66,
+    offbeatInclusion: 0.3,
+    variation: 0.5,
+    beatPriority: 0.72,
   },
   hard: {
     density: 0.72,

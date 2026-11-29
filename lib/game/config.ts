@@ -1,75 +1,126 @@
 /**
- * Central gameplay configuration for the Chart Lab falling-tile preview.
+ * Central gameplay configuration for the Chart Lab falling-tile playfield.
  *
- * Timing windows, scoring, fall speed, countdown, controls and board dimensions
- * all live here so they can be tuned in one place. The engine and the renderer
- * read this object instead of hard-coding numbers.
+ * Timing windows, scoring, hold-note rules, fall speed, countdown, input
+ * mapping and board proportions all live here so they can be tuned in one
+ * place. The engine, hit testing and the renderer read this object instead of
+ * hard-coding numbers.
  */
 
 export interface LaneBinding {
-  /** KeyboardEvent.code values that trigger this lane. */
+  /** KeyboardEvent.code values for the optional desktop fallback. */
   codes: string[];
-  /** Short label shown on the touch pad and in the legend. */
+  /** Short internal label (never rendered as the primary control). */
   label: string;
+}
+
+/** Timing grades around a tile's target timestamp, in seconds. */
+export interface TimingConfig {
+  perfect: number;
+  good: number;
+  /** How far *before* the target a tile may still be hit. */
+  early: number;
+  /** How far *after* the target a tile may still be hit. */
+  late: number;
+}
+
+export interface HoldConfig {
+  enabled: boolean;
+  /** Hold lengths in seconds, chosen deterministically per tile. */
+  durations: number[];
+  /** The most common hold length. */
+  commonDuration: number;
+  /** Share of eligible chart events turned into hold tiles. */
+  frequency: number;
+  /** Minimum seconds between the start of two hold tiles. */
+  minGap: number;
+  /** Clearance kept from any later tile in the same lane, in seconds. */
+  laneClearance: number;
+  /** Bonus points for a fully held note (on top of the press grade). */
+  bonus: number;
+  /** Below this completion share the hold fails outright. */
+  minCompletion: number;
+  /** Completion share from which the press grade is kept. */
+  fullCompletion: number;
 }
 
 export interface GameplayConfig {
   /** Seconds a tile takes to travel from the top of the field to the hit line. */
   fallDuration: number;
-  /** Absolute timing windows in seconds. */
-  perfectWindow: number;
-  goodWindow: number;
+  timing: TimingConfig;
   /** Points awarded per judgement. */
   scores: {
     perfect: number;
     good: number;
+    early: number;
+    late: number;
     miss: number;
   };
+  hold: HoldConfig;
   /** Countdown length in seconds before the audio and gameplay clock start. */
   countdown: number;
   /** Seconds of song after the last allowed event before completion is forced. */
   completionTail: number;
   lanes: LaneBinding[];
   effects: {
-    /** How long a hit judgement flash stays visible, in ms. */
+    /** How long a judgement flash stays visible, in ms. */
     judgementMs: number;
+    /** How long a hit burst stays visible, in ms. */
+    hitMs: number;
     /** How long a lane press glow stays visible, in ms. */
     laneFlashMs: number;
     /** How long a miss flash stays visible, in ms. */
     missMs: number;
+    /** How long a hold-completion flash stays visible, in ms. */
+    holdMs: number;
   };
   dimensions: {
-    /** Distance from the bottom of the board to the hit line, in px. */
-    hitLineInset: number;
-    tileHeightRatio: number;
+    /** The playfield never grows wider than this, even on a desktop. */
+    maxBoardWidth: number;
+    /** Hit line position as a share of the playfield height. */
+    hitLineRatio: number;
+    /** Normal tile length as a share of the distance to the hit line. */
+    normalTileRatio: number;
     minTileHeight: number;
     maxTileHeight: number;
-    laneGapRatio: number;
-    maxLaneGap: number;
+    /** Tile width as a share of the lane width. */
+    tileWidthRatio: number;
+    minTileWidth: number;
   };
 }
 
 export const GAMEPLAY_CONFIG: GameplayConfig = {
   fallDuration: 1.85,
-  perfectWindow: 0.05,
-  goodWindow: 0.1,
-  scores: { perfect: 100, good: 60, miss: 0 },
+  timing: { perfect: 0.05, good: 0.1, early: 0.26, late: 0.16 },
+  scores: { perfect: 100, good: 60, early: 30, late: 22, miss: 0 },
+  hold: {
+    enabled: true,
+    durations: [0.7, 1, 1.4],
+    commonDuration: 1,
+    frequency: 0.07,
+    minGap: 2.4,
+    laneClearance: 0.16,
+    bonus: 100,
+    minCompletion: 0.35,
+    fullCompletion: 0.92,
+  },
   countdown: 3,
   completionTail: 0,
   lanes: [
-    { codes: ["KeyD", "ArrowLeft"], label: "D" },
-    { codes: ["KeyF", "ArrowDown"], label: "F" },
-    { codes: ["KeyJ", "ArrowUp"], label: "J" },
-    { codes: ["KeyK", "ArrowRight"], label: "K" },
+    { codes: ["KeyD", "ArrowLeft"], label: "L1" },
+    { codes: ["KeyF", "ArrowDown"], label: "L2" },
+    { codes: ["KeyJ", "ArrowUp"], label: "L3" },
+    { codes: ["KeyK", "ArrowRight"], label: "L4" },
   ],
-  effects: { judgementMs: 620, laneFlashMs: 190, missMs: 520 },
+  effects: { judgementMs: 560, hitMs: 380, laneFlashMs: 170, missMs: 460, holdMs: 620 },
   dimensions: {
-    hitLineInset: 84,
-    tileHeightRatio: 0.17,
-    minTileHeight: 12,
-    maxTileHeight: 26,
-    laneGapRatio: 0.12,
-    maxLaneGap: 14,
+    maxBoardWidth: 520,
+    hitLineRatio: 0.66,
+    normalTileRatio: 0.29,
+    minTileHeight: 52,
+    maxTileHeight: 250,
+    tileWidthRatio: 0.84,
+    minTileWidth: 32,
   },
 };
 
@@ -79,4 +130,37 @@ export function laneForCode(code: string, config: GameplayConfig = GAMEPLAY_CONF
     if (config.lanes[lane].codes.includes(code)) return lane;
   }
   return null;
+}
+
+/**
+ * Grade an input offset (input time − target time, in seconds).
+ * Returns null when the offset is outside every playable window.
+ */
+export function classifyOffset(
+  offset: number,
+  timing: TimingConfig = GAMEPLAY_CONFIG.timing,
+): "perfect" | "good" | "early" | "late" | null {
+  if (!Number.isFinite(offset)) return null;
+  const magnitude = Math.abs(offset);
+  if (magnitude <= timing.perfect) return "perfect";
+  if (magnitude <= timing.good) return "good";
+  if (offset < 0 && -offset <= timing.early) return "early";
+  if (offset > 0 && offset <= timing.late) return "late";
+  return null;
+}
+
+/** True when a tile may be tapped at this offset (used by hit testing). */
+export function isHittableOffset(
+  offset: number,
+  timing: TimingConfig = GAMEPLAY_CONFIG.timing,
+): boolean {
+  return classifyOffset(offset, timing) !== null;
+}
+
+/** Maximum points one tile can award, used for accuracy denominators. */
+export function maxPointsFor(
+  kind: "tap" | "hold",
+  config: GameplayConfig = GAMEPLAY_CONFIG,
+): number {
+  return kind === "hold" ? config.scores.perfect + config.hold.bonus : config.scores.perfect;
 }
