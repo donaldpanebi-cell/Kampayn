@@ -116,6 +116,54 @@ export function tileRect(
   };
 }
 
+/**
+ * Seconds after a tile's target timestamp at which its whole body has left the
+ * playfield: the leading edge has travelled one board height *plus* the tile's
+ * own length past the hit line. Past this point a tile is genuinely gone, not
+ * merely late, which is what the miss rule and the late hit window use.
+ */
+export function tileExitSeconds(
+  length: number,
+  layout: BoardLayout,
+  fallDuration: number,
+): number {
+  const exitProgress = (layout.height + length) / Math.max(1, layout.fieldHeight);
+  return Math.max(0, (exitProgress - 1) * fallDuration);
+}
+
+/**
+ * The longest time any tile can stay visible after its target on this board.
+ * Used to bound the draw range and the hit-test lookup window.
+ */
+export function maxExitSeconds(
+  layout: BoardLayout,
+  config: GameplayConfig = GAMEPLAY_CONFIG,
+): number {
+  const longestHold = config.hold.durations.length > 0 ? Math.max(...config.hold.durations) : 0;
+  return Math.max(
+    config.timing.late,
+    tileExitSeconds(layout.tileHeight, layout, config.fallDuration),
+    tileExitSeconds(
+      tileLength("hold", longestHold, layout),
+      layout,
+      config.fallDuration,
+    ),
+  );
+}
+
+/**
+ * y of the hold progress front inside a tile body. 0 → the leading edge, 1 →
+ * the tail, so the front travels upward as the hold is completed and the
+ * remaining (bright) part of the body drains away.
+ */
+export function holdProgressFrontY(
+  rect: { y: number; height: number; bottomY: number },
+  completion: number,
+): number {
+  const share = Math.min(1, Math.max(0, completion));
+  return rect.bottomY - rect.height * share;
+}
+
 export function isTileVisible(
   targetTime: number,
   songTime: number,

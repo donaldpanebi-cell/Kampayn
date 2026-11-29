@@ -16,6 +16,9 @@ import type {
   PressResult,
 } from "./types";
 
+/** Seconds after its target at which a tile's whole body has left the field. */
+export type ExitDelay = (tile: GameTile) => number;
+
 /**
  * Deterministic four-lane gameplay state for one chart.
  *
@@ -49,6 +52,12 @@ export class GameEngine {
   private readonly laneCursor: number[] = [0, 0, 0, 0];
   private readonly activeHolds: GameTile[] = [];
   private cursor = 0;
+  /**
+   * How long a tile stays visible past its target on the current board.
+   * The UI supplies this from the board geometry; without it the engine falls
+   * back to the graded late window.
+   */
+  private exitDelayFn: ExitDelay = () => this.config.timing.late;
 
   constructor(
     chart: Chart,
@@ -108,8 +117,42 @@ export class GameEngine {
   }
 
   /**
-   * Advance the clock. Expires overdue tiles (miss) and completes holds whose
-   * end has been reached while the player is still holding.
+   * Tell the engine how long tiles stay visible after their target on the
+   * current board, so a visible tile is never judged a miss and can still be
+   * hit. The renderer and the engine therefore agree exactly.
+   */
+  setExitDelay(fn: ExitDelay | null): void {
+    this.exitDelayFn = fn ?? (() => this.config.timing.late);
+  }
+
+  /** Seconds after `tile.time` at which the whole tile has left the field. */
+  lateAllowance(tile: GameTile): number {
+    const exit = this.exitDelayFn(tile);
+    return Math.max(
+      this.config.timing.late,
+      Number.isFinite(exit) ? exit : this.config.timing.late,
+    );
+  }
+
+  /**
+   * Grade a press on a tile at a given song time, or null when the press must
+   * be ignored. Inside the graded windows the usual grades apply; once those
+   * close the tile is still playable while any of its body remains on screen,
+   * and those hits always grade Late.
+   */
+  gradeFor(tile: GameTile, atTime: number): HitJudgement | null {
+    if (!Number.isFinite(atTime)) return null;
+    const offset = atTime - tile.time;
+    const graded = classifyOffset(offset, this.config.timing);
+    if (graded) return graded;
+    if (offset > this.config.timing.late && offset <= this.lateAllowance(tile)) return "late";
+    return null;
+  }
+
+  /**
+   * Advance the clock. Expires tiles whose whole body has left the playfield
+   * (miss) and completes holds whose end has been reached while the player is
+   * still holding.
    */
   tick(songTime: number): { missed: GameTile[]; completed: GameTile[] } {
     const missed: GameTile[] = [];
@@ -129,25 +172,22 @@ export class GameEngine {
       }
     }
 
-    const deadline = songTime - this.config.timing.late;
-    while (this.cursor < this.tiles.length) {
-      const tile = this.tiles[this.cursor];
-      if (tile.judgement) {
-        this.cursor++;
-        continue;
-      }
-      // Active holds resolve through the hold logic above.
-      if (tile.holdActive) {
-        this.cursor++;
-        continue;
-      }
-      if (tile.time < deadline) {
+    // A tile is only a miss once its entire body has left the bottom of the
+    // playfield, which is later than the graded window closes. The scan starts
+    // at the first unresolved tile and stops at the first tile whose target is
+    // still in the future, so the work per frame stays small.
+    let index = this.cursor;
+    while (index < this.tiles.length) {
+      const tile = this.tiles[index];
+      if (tile.time > songTime) break;
+      if (!tile.judgement && !tile.holdActive && songTime >= tile.time + this.lateAllowance(tile) - 1e-6) {
         this.registerMiss(tile);
         missed.push(tile);
-        this.cursor++;
-        continue;
       }
-      break;
+      index++;
+    }
+    while (this.cursor < this.tiles.length && this.tiles[this.cursor].judgement) {
+      this.cursor++;
     }
     return { missed, completed };
   }
@@ -178,8 +218,16 @@ export class GameEngine {
     if (tile.judgement || tile.holdActive) return refused(missed, completed);
 
     const offset = atTime - tile.time;
-    const judgement = classifyOffset(offset, this.config.timing);
+    const judgement = this.gradeFor(tile, atTime);
     if (!judgement) return refused(missed, completed);
+
+    // A hold grabbed late needs enough of itself left to actually hold.
+    if (tile.kind === "hold") {
+      const remaining = this.holdEnd(tile) - atTime;
+      if (remaining < tile.holdDuration * this.config.hold.minGrabRemaining) {
+        return refused(missed, completed);
+      }
+    }
 
     tile.hitOffset = offset;
     tile.pressJudgement = judgement;
@@ -279,8 +327,8 @@ export class GameEngine {
       if (tile.judgement || tile.holdActive) continue;
       const offset = atTime - tile.time;
       if (offset < -this.config.timing.early) break;
-      if (offset > this.config.timing.late) continue;
-      const judgement = classifyOffset(offset, this.config.timing);
+      if (offset > this.lateAllowance(tile)) continue;
+      const judgement = this.gradeFor(tile, atTime);
       if (!judgement) continue;
       const distance = Math.abs(offset);
       if (distance < bestDistance) {

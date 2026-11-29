@@ -98,11 +98,18 @@ The bundled sample WAV is served as a static asset like any other file.
 - **Open gameplay preview** from the chart panel or the strip below it. The game uses the current
   chart — timestamps, lanes and manual edits included.
 - Four tall lanes with thin separators, the hit line at ~66% of the playfield and long bar tiles
-  (about 26% of the approach area). The board is capped at 560 px and centred on desktop.
-- **Tap the tiles themselves.** Touch or click anywhere inside a falling tile; there are no lane
-  pads and no key letters on screen. A tap is judged by the tile's timestamp and the audio clock.
-- **Hold tiles** are visibly longer, with a rail that fills while you keep contact. Hold for the
-  end of the note to keep the full bonus; release early and you keep only part of it.
+  (about 29% of the approach area). The board is capped at 520 px and centred on desktop.
+- **Tap the tiles themselves.** Touch or click anywhere inside a falling tile, with a few pixels of
+  slop around its edges; there are no lane pads and no key letters on screen. A tap is judged by
+  the tile's timestamp and the audio clock.
+- **Tap a tile while it is visible, not only on the line.** After the graded windows close a tile is
+  still playable (graded Late, 22 points) until its whole body has left the bottom of the playfield;
+  only then is it a miss, and only once.
+- **Hold tiles** are visibly longer. On activation the body switches to its held state: the part
+  already held dims, the part still to come stays lit, and a bright front band with a small knob
+  travels up the body as the hold's progress drains, so the remaining hold is readable at a glance.
+  Holding to the end flashes the lane and pays the bonus; letting go early collapses the tile into
+  an amber break flash with a `HOLD BROKEN` caption and keeps only the partial reward.
 - Ready screen shows the song, duration, Easy/Hard tile and hold counts, the timing grades and a
   three-line “how to play”. Start begins a 3-second countdown; sound starts at zero.
 - HUD keeps only the essentials: exit, song, difficulty, score, accuracy, misses, pause, restart.
@@ -365,16 +372,25 @@ still exists as an invisible desktop fallback; it is never shown as the control 
 | Perfect | ±50 ms → 100 points |
 | Good | ±100 ms → 60 points |
 | Early | 100–260 ms early → 30 points |
-| Late | 100–160 ms late → 22 points |
-| Outside the window | no hit; the tile is then missed |
-| Miss | 0 points, breaks combo |
+| Late | more than 100 ms late while the tile is visible → 22 points |
+| Outside the window | more than 260 ms early, or the tile has left the field: no hit |
+| Miss | only once the whole tile has passed the bottom edge → 0 points, breaks combo |
 | Hold duration | 0.7 / 1.0 / 1.4 s, 1.0 s most common |
 | Hold bonus | 100 points, scaled by completion |
 | Countdown | 3 s |
 
 Early hits are allowed as soon as the tile is visible in the field, so a tile can be tapped before
 it reaches the line — but a tap far from the timestamp is graded *Early* and worth much less than a
-Perfect one. A tile only becomes a miss after its Late window closes.
+Perfect one.
+
+Late is where the game differs from a phase-locked rhythm game: passing the hit line and even the
+100–160 ms graded window never ends a tile's life. The engine asks the board geometry when the
+whole body (leading edge plus its own length) will be past the bottom edge
+(`tileExitSeconds`), keeps the tile hittable until then, and only registers the miss at that
+moment — exactly when the renderer stops drawing it. On the default phone board that is roughly
+1.5 s of extra visible time per tile. The engine and the renderer share the same `setExitDelay`
+value, so the rule and what is on screen always agree; a miss still resolves once and never
+repeats.
 
 **Hold notes** are a deliberate chart transformation, not detected sustain: `lib/game/holds.ts`
 extends a seeded ~7% of suitable events (on the pulse, with real strength, clear of any other tile
@@ -390,13 +406,18 @@ percentage. A miss resets the current combo; `maxCombo` is kept.
 
 ### Rendering and lifecycle
 
-The playfield is one `<canvas>` painted by a single `requestAnimationFrame` loop. Only tiles inside
-the approach window and unjudged tiles are drawn; the loop stops when paused, complete, exited or
-unmounted. React state changes only when a judgement changes the HUD, so dense Hard charts do not
-re-render the tree per frame. Progress and the song clock are written straight to DOM nodes.
-Effects are timestamped entries in a ref, culled once older than the longest effect lifetime, and
-drawn as an expanding ring, a short light column and a single judgement caption below the line —
-never large text over upcoming tiles.
+The playfield is one `<canvas>` painted by a single `requestAnimationFrame` loop. The background,
+lane beds and separators are painted once into an offscreen layer and blitted per frame; tiles,
+the hit line and effects are the only per-frame work. Tiles use a translucent outline instead of a
+blurred shadow, and the hit line uses two thin bars instead of a shadow, which keeps the loop cheap
+on phone-class CPUs without losing the glow. The draw range covers the full visible-late window, so
+a held tile stays on screen for the whole hold. The loop stops when paused, complete, exited or
+unmounted, and is recreated only by a phase change. React state changes only when a judgement
+changes the HUD, so dense Hard charts do not re-render the tree per frame. Progress and the song
+clock are written straight to DOM nodes (the clock is skipped when the tenth of a second has not
+changed). Effects are timestamped entries in a ref, culled once older than the longest effect
+lifetime, and drawn as an expanding ring, a short light column and a single judgement caption below
+the line — never large text over upcoming tiles.
 
 Completion is driven by the audio: the element's `ended` event (or the song clock reaching the
 duration) finishes the run and sweeps any unjudged tiles and unfinished holds. Hitting the last tile
@@ -426,15 +447,18 @@ Keyboard: `Delete`/`Backspace` removes the selected tile, `Ctrl/⌘ + Z` undoes 
   accents preserved, determinism, density/spacing/off-beat settings, distinct Easy/Hard charts,
   add/delete/lane/nudge edits and refusals, undo snapshots, statistics arithmetic, density buckets,
   JSON schema and CSV rows/values.
-- `npm run test:gameplay` — **48/48 checks**: hit-line placement and tile proportions at
+- `npm run test:gameplay` — **67/67 checks**: hit-line placement and tile proportions at
   360/390/430 px and desktop, hold-length scaling, spawn/visibility, exact hit-line sync at several
-  fall speeds, the timing grade model, direct tile hit testing (tap, early tap, empty space, wrong
-  lane, tile not yet visible), perfect/good/early/late scoring, refusal outside the window,
-  duplicate prevention, score/combo/accuracy arithmetic, miss timing, hold initiation, progress
-  from song time, full completion, early release, dropped hold, duplicate-reward protection,
-  pause/resume, restart, hold-generation constraints (determinism, frequency, spacing, lane
-  collisions), Easy/Hard pacing (Easy 61 vs Hard 104 tiles on the test groove, Hard identical to
-  Phase 3), a 900-tile chart, edited-chart compatibility and the keyboard fallback.
+  fall speeds, the timing grade model, direct tile hit testing (anywhere in the body, edge
+  tolerance, empty space, wrong lane, other tile not under the finger, overlapping bodies,
+  duplicates, rapid multi-lane presses), perfect/good/early/late scoring, refusal outside the
+  window, score/combo/accuracy arithmetic, the visible-tile miss rule (not a miss past the graded
+  window, not a miss while partly below the field, exactly one miss only when the full body has
+  left, late presses still score, no press after it has gone), hold initiation, zero-to-full
+  progress from song time, the progress-front geometry, single resolution, early release, dropped
+  hold, pause/resume without drift, restart, hold-generation constraints, Easy/Hard pacing
+  (Easy 61 vs Hard 104 on the test groove, Hard identical to Phase 3), 1200 frames plus 400 hit
+  tests over a 900-tile chart, edited-chart compatibility and the keyboard fallback.
 - `npm run typecheck`, `npm run lint`, `npm run build` — all clean; the static export includes the
   worker chunk.
 - Browser pass (Chromium, production-like dev server): loaded the sample, analysed it, generated
@@ -455,6 +479,18 @@ Keyboard: `Delete`/`Backspace` removes the selected tile, `Ctrl/⌘ + Z` undoes 
   track produced the results screen with 49/49 judged. At 360×800, 390×844 and 430×932 there was no
   horizontal overflow and no page scrolling, with 90/98/108 px lanes, 76×139 / 82×147 / 90×169 px
   tiles, the hit line at 66% and a 47–72 px HUD. No console errors.
+- Phase 4.1 browser pass (Chromium, dev server, 1024×768 and 390×844): a fixed-position tap loop at
+  the hit line on the Hard chart ended with 3 perfect, **4 late**, 0 early and 42 misses over 49
+  judged — late presses on tiles past the line now register. Pressing the real hold at 4.991 s
+  (lane 0) left the score at 0 for the whole hold, then jumped to 200 (perfect press + full bonus)
+  when the 1.0 s hold ended; the canvas showed the body switching to its held state, the consumed
+  part dimming below the line and the lit remainder shrinking with the moving front band. A hold
+  grabbed 0.3 s late and released at 15% resolved as one miss with 25 consolation points, and a
+  hold released at 50% produced the amber break flash. Pause froze an active hold at 0:05.2 with
+  the score still 0 and Resume continued it. Frame timing under 6× CPU throttling at 390×844:
+  **16.75 ms average, p95 16.8 ms, 0.5% of frames over 25 ms**, against **37.6 ms average, p95
+  50 ms, 97.9% over 25 ms** for the same scene on the Phase 4 build (94 vs 209 frames in the same
+  3.5 s window). No console errors.
 - Phase 3 browser pass (Chromium, dev server): opened the gameplay preview from the Hard chart,
   saw both Easy (16) and Hard (49) tile counts on the ready screen, counted in and played; pressed
   D/F/J/K and the touch pads, scoring 2,380 with 16 perfect, 13 good and 20 misses over 49 judged
@@ -495,7 +531,12 @@ handling rather than measured on hardware.
   hold length is chosen from a seeded, conservative share of strong on-beat events; it is not the
   real length of the instrument's note.
 - Holds auto-complete at their end while the finger is still down; there is no extra release-window
-  bonus. Releasing during a pause resolves the hold at the frozen song time.
+  bonus. Releasing during a pause resolves the hold at the frozen song time. A hold grabbed very
+  late (under 25% of its length left) is refused rather than started, so the score cannot be farmed
+  from a hold that is already over.
+- The visible-late window is generous by design (about 1.5 s on a phone board), and every hit in it
+  grades the same Late 22 points. It is not a per-millisecond lateness curve; a later refinement
+  could scale late points with the distance travelled.
 - Direct input is tuned for a single finger per note. Multi-touch works (each pointer can hold its
   own tile) but there is no dedicated chord/hand-position assist.
 - The preview is single-player, local and not persisted: results disappear when you leave the

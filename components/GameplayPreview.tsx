@@ -14,7 +14,12 @@ import { drawGame } from "@/lib/game/draw";
 import { emptySnapshot, GameEngine } from "@/lib/game/engine";
 import { buildHoldPlan, type HoldPlan } from "@/lib/game/holds";
 import { findTileAt } from "@/lib/game/hit";
-import { computeLayout, type BoardLayout } from "@/lib/game/layout";
+import {
+  computeLayout,
+  tileExitSeconds,
+  tileLength,
+  type BoardLayout,
+} from "@/lib/game/layout";
 import type { GameEffect, GameSnapshot, GameTile, Judgement } from "@/lib/game/types";
 
 type Phase = "ready" | "countdown" | "playing" | "paused" | "complete";
@@ -77,6 +82,7 @@ export function GameplayPreview({
   const holdsRef = useRef<HoldSession[]>([]);
   const progressFillRef = useRef<HTMLSpanElement | null>(null);
   const progressTimeRef = useRef<HTMLSpanElement | null>(null);
+  const progressLabelRef = useRef<string>("");
 
   useEffect(() => {
     phaseRef.current = phase;
@@ -125,12 +131,33 @@ export function GameplayPreview({
     (songTime: number) => {
       const ratio = duration > 0 ? Math.min(1, Math.max(0, songTime / duration)) : 0;
       if (progressFillRef.current) progressFillRef.current.style.width = `${ratio * 100}%`;
-      if (progressTimeRef.current) {
-        progressTimeRef.current.textContent = formatClock(Math.max(0, songTime), true);
+      const label = formatClock(Math.max(0, songTime), true);
+      // The clock only changes ten times a second; skip the DOM write otherwise.
+      if (progressTimeRef.current && progressLabelRef.current !== label) {
+        progressLabelRef.current = label;
+        progressTimeRef.current.textContent = label;
       }
     },
     [duration],
   );
+
+  /**
+   * Tie the engine's miss window to the board geometry: a tile only expires
+   * once its whole body has left the screen, exactly where the renderer stops
+   * drawing it.
+   */
+  const applyExitDelay = useCallback(() => {
+    const engine = engineRef.current;
+    const layout = layoutRef.current;
+    if (!engine || !layout) return;
+    engine.setExitDelay((tile) =>
+      tileExitSeconds(
+        tileLength(tile.kind, tile.holdDuration, layout),
+        layout,
+        GAMEPLAY_CONFIG.fallDuration,
+      ),
+    );
+  }, []);
 
   const finishGame = useCallback(() => {
     const engine = engineRef.current;
@@ -190,6 +217,7 @@ export function GameplayPreview({
       const plan: HoldPlan = buildHoldPlan(source, GAMEPLAY_CONFIG);
       const engine = new GameEngine(source, GAMEPLAY_CONFIG, plan);
       engineRef.current = engine;
+      applyExitDelay();
       effectsRef.current = [];
       holdsRef.current = [];
       finishedRef.current = false;
@@ -201,7 +229,7 @@ export function GameplayPreview({
       countdownStartRef.current = performance.now();
       setPhase("countdown");
     },
-    [getAudio, updateProgress],
+    [applyExitDelay, getAudio, updateProgress],
   );
 
   const pause = useCallback(() => {
@@ -271,11 +299,14 @@ export function GameplayPreview({
       const atTime = audio ? audio.currentTime : engine.songTime;
       const outcome = engine.release(session.tile, atTime);
       if (!outcome) return;
-      pushEffect(
-        session.tile.lane,
-        outcome.judgement === "miss" ? "miss" : "hold",
-        outcome.judgement,
-      );
+      if (outcome.completed) {
+        pushEffect(session.tile.lane, "hold", outcome.judgement);
+      } else if (outcome.judgement === "miss") {
+        pushEffect(session.tile.lane, "miss", "miss");
+      } else {
+        // Letting go early keeps the press grade but has to read as a break.
+        pushEffect(session.tile.lane, "break", null);
+      }
       setHud(engine.snapshot());
     },
     [getAudio, pushEffect],
@@ -341,8 +372,9 @@ export function GameplayPreview({
   // when paused, completed or unmounted.
   useEffect(() => {
     if (phase !== "countdown" && phase !== "playing") return;
-    const canvas = canvasRef.current;
-    const ctx = canvas?.getContext("2d");
+        const canvas = canvasRef.current;
+    // An opaque context skips per-frame alpha compositing with the page.
+    const ctx = canvas?.getContext("2d", { alpha: false });
     if (!canvas || !ctx) return;
 
     let cancelled = false;
@@ -357,6 +389,7 @@ export function GameplayPreview({
       canvas.height = Math.round(cssHeight * dpr);
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       layoutRef.current = computeLayout(cssWidth, cssHeight, GAMEPLAY_CONFIG);
+      applyExitDelay();
     };
     resize();
     const observer = new ResizeObserver(resize);
@@ -432,7 +465,16 @@ export function GameplayPreview({
       cancelAnimationFrame(raf);
       observer.disconnect();
     };
-  }, [phase, beginPlaying, finishGame, getAudio, duration, pushEffect, updateProgress]);
+  }, [
+    phase,
+    beginPlaying,
+    finishGame,
+    getAudio,
+    duration,
+    pushEffect,
+    updateProgress,
+    applyExitDelay,
+  ]);
 
   // Keyboard fallback + pause shortcut. No key labels are shown in the HUD.
   useEffect(() => {
@@ -484,8 +526,9 @@ export function GameplayPreview({
           <p className="game-eyebrow">Falling-tile playfield</p>
           <h1 className="game-song-title">{songName}</h1>
           <p className="game-ready-copy muted">
-            Tap the tiles themselves as they reach the line. Long glowing tiles are holds — keep
-            your finger down until the tail reaches the line.
+            Tap the tiles themselves as they reach the line — you can still hit one until it has
+            left the screen. Long glowing tiles are holds: keep your finger down while the lit part
+            drains.
           </p>
 
           <dl className="game-ready-meta">
@@ -542,8 +585,8 @@ export function GameplayPreview({
             <div className="game-how-item">
               <span className="game-how-title">Hold the long tile</span>
               <span className="muted">
-                The progress rail fills while you hold. Letting go early keeps only part of the
-                points.
+                The lit part of the tile drains as you hold and a bright band marks the progress.
+                Letting go early breaks the hold and keeps only part of the points.
               </span>
             </div>
             <div className="game-how-item">

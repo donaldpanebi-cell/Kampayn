@@ -1,7 +1,8 @@
 /**
- * Headless validation of the Phase 4 rhythm gameplay: direct tile input, the
- * graded early/late timing model, hold notes, difficulty pacing, board
- * geometry, audio-clock safety and performance.
+ * Headless validation of the Phase 4.1 rhythm gameplay: direct tile input with
+ * tolerance, the graded early/late timing model, the visible-tile miss rule,
+ * hold notes and their progress indicator, difficulty pacing, board geometry,
+ * audio-clock safety and performance.
  *
  * Run with: npm run test:gameplay
  */
@@ -19,9 +20,17 @@ import {
   songCompleted,
 } from "../lib/game/clock";
 import { GameEngine } from "../lib/game/engine";
-import { findTileAt } from "../lib/game/hit";
+import { findTileAt, tilesAt } from "../lib/game/hit";
 import { buildHoldPlan, isHoldEligible, type HoldPlan } from "../lib/game/holds";
-import { computeLayout, isTileVisible, tileLength, tileRect } from "../lib/game/layout";
+import {
+  computeLayout,
+  holdProgressFrontY,
+  isTileVisible,
+  maxExitSeconds,
+  tileExitSeconds,
+  tileLength,
+  tileRect,
+} from "../lib/game/layout";
 
 let checks = 0;
 let failures = 0;
@@ -122,6 +131,42 @@ const PHONE = computeLayout(390, 844);
 const SMALL_PHONE = computeLayout(360, 800);
 const LARGE_PHONE = computeLayout(430, 932);
 const DESKTOP = computeLayout(1440, 900);
+
+/**
+ * An engine wired to a board, which is what the UI does: the miss rule and the
+ * late hit window follow the tile's full body until it leaves the screen.
+ */
+function withBoard(chart: Chart, layout = PHONE, plan: HoldPlan | null = null): GameEngine {
+  const engine = new GameEngine(chart, GAMEPLAY_CONFIG, plan);
+  engine.setExitDelay((tile) =>
+    tileExitSeconds(
+      tileLength(tile.kind, tile.holdDuration, layout),
+      layout,
+      GAMEPLAY_CONFIG.fallDuration,
+    ),
+  );
+  return engine;
+}
+
+/** Centre of a tile's drawn body at a song time, for pointer simulation. */
+function centreOf(
+  tileTime: number,
+  lane: Lane,
+  songTime: number,
+  layout = PHONE,
+  kind: "tap" | "hold" = "tap",
+  duration = 0,
+) {
+  const rect = tileRect(
+    tileTime,
+    songTime,
+    lane,
+    GAMEPLAY_CONFIG.fallDuration,
+    layout,
+    tileLength(kind, duration, layout),
+  );
+  return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2, rect };
+}
 
 console.log("Phase 4 rhythm gameplay\n");
 
@@ -364,17 +409,79 @@ console.log("Phase 4 rhythm gameplay\n");
 }
 
 // ---------------------------------------------------------------------------
-// Miss detection
+// Miss detection: a tile is only gone once its whole body is off screen
 // ---------------------------------------------------------------------------
 {
-  const engine = new GameEngine(makeChart([{ time: 3, lane: 0 }]));
-  const early = engine.advance(3 + GAMEPLAY_CONFIG.timing.late - 0.01);
-  const late = engine.advance(3 + GAMEPLAY_CONFIG.timing.late + 0.01);
-  const again = engine.advance(4);
+  const EXIT = tileExitSeconds(PHONE.tileHeight, PHONE, GAMEPLAY_CONFIG.fallDuration);
+  const exitRect = tileRect(3, 3 + EXIT, 0, GAMEPLAY_CONFIG.fallDuration, PHONE);
+  const halfRect = tileRect(3, 3 + EXIT * 0.5, 0, GAMEPLAY_CONFIG.fallDuration, PHONE);
+
+  const onScreenWanted =
+    approx(halfRect.bottomY - halfRect.height < PHONE.height, true) &&
+    halfRect.bottomY > PHONE.hitLineY;
+  const exitExact = approx(exitRect.bottomY - exitRect.height, PHONE.height, 0.5);
+
+  const engine = withBoard(makeChart([{ time: 3, lane: 0 }]));
+  const justLate = engine.advance(3 + GAMEPLAY_CONFIG.timing.late + 0.01);
   check(
-    "misses are only registered after the window closes",
-    early.length === 0 && late.length === 1 && again.length === 0 && engine.counts.miss === 1,
-    "no miss before the late window closes, exactly one after it does",
+    "passing the graded window is not a miss",
+    justLate.length === 0 && engine.counts.miss === 0 && engine.tiles[0].judgement === null,
+    `the tile is still on screen ${(EXIT * 1000).toFixed(0)} ms after its target − the old rule expired it at ${GAMEPLAY_CONFIG.timing.late * 1000} ms`,
+  );
+
+  const partial = engine.advance(3 + EXIT * 0.5);
+  check(
+    "a tile partly below the field is not a miss",
+    partial.length === 0 &&
+      engine.counts.miss === 0 &&
+      onScreenWanted &&
+      engine.tiles[0].judgement === null,
+    `halfway through its exit the body still overlaps the field (bottomY ${Math.round(halfRect.bottomY)} of ${PHONE.height} px)`,
+  );
+
+  const gone = engine.advance(3 + EXIT + 0.01);
+  const goneAgain = engine.advance(3 + EXIT + 2);
+  check(
+    "a fully exited tile becomes exactly one miss",
+    gone.length === 1 &&
+      goneAgain.length === 0 &&
+      engine.counts.miss === 1 &&
+      engine.tiles[0].judgement === "miss" &&
+      exitExact,
+    `the tile leaves the field only when its full height has passed ${PHONE.height} px, and it misses once`,
+  );
+
+  const lateHit = withBoard(makeChart([{ time: 3, lane: 0 }]));
+  const lateTile = lateHit.tiles[0];
+  const latePress = lateHit.pressTile(lateTile, 3 + 0.4);
+  check(
+    "a tile can still be hit after crossing the line",
+    latePress.hit &&
+      latePress.judgement === "late" &&
+      lateTile.points === GAMEPLAY_CONFIG.scores.late &&
+      lateHit.counts.miss === 0,
+    `a press ${400} ms late on a visible tile scores Late (${lateTile.points} points)`,
+  );
+
+  const edge = withBoard(makeChart([{ time: 3, lane: 0 }]));
+  const edgeTile = edge.tiles[0];
+  const edgePress = edge.pressTile(edgeTile, 3 + EXIT - 0.02);
+  check(
+    "the hit expires only with the tile",
+    edgePress.hit && edgeTile.judgement === "late" && edge.counts.miss === 0,
+    "a press just before the body leaves the screen still registers",
+  );
+
+  const afterGone = withBoard(makeChart([{ time: 3, lane: 0 }]));
+  const afterGoneTile = afterGone.tiles[0];
+  const refused = afterGoneTile ? afterGone.pressTile(afterGoneTile, 3 + EXIT + 0.05) : null;
+  check(
+    "a tile that has left the field cannot be hit",
+    refused !== null &&
+      !refused.hit &&
+      afterGoneTile.judgement === "miss" &&
+      afterGone.counts.miss === 1,
+    "after the exit the tile resolves as a miss, once",
   );
 }
 
@@ -761,6 +868,231 @@ console.log("Phase 4 rhythm gameplay\n");
       laneForCode("KeyK") === 3 &&
       laneForCode("KeyA") === null,
     "the invisible desktop fallback keeps working",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Hold progress indicator
+// ---------------------------------------------------------------------------
+{
+  const chart = makeChart([{ time: 4, lane: 2 }]);
+  const engine = withBoard(chart, PHONE, holdPlanFor([["evt-0001", 1]]));
+  const tile = engine.tiles[0];
+  const length = tileLength("hold", 1, PHONE);
+  const rect = tileRect(4, 4, 2, GAMEPLAY_CONFIG.fallDuration, PHONE, length);
+
+  const press = engine.pressTile(tile, 4);
+  check(
+    "hold progress starts the moment the hold activates",
+    press.holdStarted &&
+      tile.holdActive &&
+      tile.holdCompletion === 0 &&
+      approx(holdProgressFrontY(rect, tile.holdCompletion), rect.bottomY),
+    "completion is 0 and the progress front sits on the leading edge on the first active frame",
+  );
+
+  engine.tick(4.25);
+  const quarter = tile.holdCompletion;
+  engine.tick(4.6);
+  const middle = tile.holdCompletion;
+  engine.tick(4.6);
+  const frozen = tile.holdCompletion;
+  check(
+    "hold progress is driven by the song clock",
+    approx(quarter, 0.25, 1e-9) && approx(middle, 0.6, 1e-9) && approx(frozen, middle, 1e-9),
+    `25% at 0.25 s and 60% at 0.6 s of a 1 s hold, unchanged while the clock stands still`,
+  );
+
+  const frontStart = holdProgressFrontY(rect, 0);
+  const frontHalf = holdProgressFrontY(rect, 0.5);
+  const frontEnd = holdProgressFrontY(rect, 1);
+  check(
+    "the progress indicator travels the length of the body",
+    approx(frontStart, rect.bottomY) &&
+      approx(frontHalf, rect.bottomY - rect.height * 0.5) &&
+      approx(frontEnd, rect.y) &&
+      frontEnd > 0,
+    `front moves from the leading edge (${Math.round(frontStart)} px) to the tail (${Math.round(frontEnd)} px) through the middle`,
+  );
+
+  const completions: number[] = [];
+  engine.tick(5);
+  completions.push(tile.holdCompletion);
+  engine.tick(6);
+  completions.push(tile.holdCompletion);
+  const done = engine.snapshot();
+  check(
+    "completing a hold resolves it exactly once",
+    done.holdsCompleted === 1 &&
+      done.judged === 1 &&
+      done.counts.perfect === 1 &&
+      done.counts.miss === 0 &&
+      approx(completions[0], 1, 1e-9) &&
+      approx(completions[1], 1, 1e-9) &&
+      !tile.holdActive,
+    "one resolution, one judgement, one completed hold",
+  );
+
+  const paused = withBoard(chart, PHONE, holdPlanFor([["evt-0001", 1]]));
+  const pausedTile = paused.tiles[0];
+  paused.pressTile(pausedTile, 4);
+  paused.tick(4.4);
+  const beforePause = pausedTile.holdCompletion;
+  // A paused game does not tick; the clock is frozen at the same song time.
+  paused.tick(4.4);
+  const afterPause = pausedTile.holdCompletion;
+  paused.tick(4.6);
+  check(
+    "pause and resume do not advance hold progress by themselves",
+    approx(beforePause, 0.4, 1e-9) &&
+      approx(afterPause, beforePause, 1e-9) &&
+      approx(pausedTile.holdCompletion, 0.6, 1e-9) &&
+      pausedTile.holdActive,
+    `frozen at ${Math.round(beforePause * 100)}% while paused, resumes from song time`,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Input: tolerance, body coverage, duplicates and rapid presses
+// ---------------------------------------------------------------------------
+{
+  const chart = makeChart([
+    { time: 3, lane: 0 },
+    { time: 3.6, lane: 2 },
+  ]);
+  const engine = withBoard(chart, PHONE);
+  const tile = engine.tiles[0];
+  const at = 2.98;
+  const body = centreOf(3, 0, at);
+
+  const hits = [
+    findTileAt(engine, PHONE, body.x, body.y, at),
+    findTileAt(engine, PHONE, body.x, body.rect.y + 6, at),
+    findTileAt(engine, PHONE, body.x, body.rect.bottomY - 6, at),
+  ];
+  check(
+    "anywhere inside the visible body registers",
+    hits.every((found) => found?.id === tile.id),
+    "top, middle and leading edge of the same tile all resolve to it",
+  );
+
+  const nearEdge = findTileAt(engine, PHONE, body.rect.x - 6, body.y, at);
+  const farOutside = findTileAt(engine, PHONE, body.rect.x - 20, body.y, at);
+  check(
+    "the hitbox has a small, bounded tolerance",
+    nearEdge?.id === tile.id && farOutside === null,
+    `${GAMEPLAY_CONFIG.input.horizontalTolerance} px outside the body still counts, 20 px does not`,
+  );
+
+  const aboveBody = findTileAt(engine, PHONE, body.x, body.rect.y - 40, at);
+  const otherLane = findTileAt(engine, PHONE, body.rect.x + PHONE.laneWidth * 1.5, body.y, at);
+  check(
+    "empty space and other lanes stay empty",
+    aboveBody === null && otherLane === null,
+    "a tap only resolves against the tile it actually touches",
+  );
+
+  const lateChart = makeChart([{ time: 3, lane: 1 }]);
+  const lateEngine = withBoard(lateChart, PHONE);
+  const lateSpot = centreOf(3, 1, 3.5);
+  const lateHit = findTileAt(lateEngine, PHONE, lateSpot.x, lateSpot.y, 3.5);
+  const EXIT = tileExitSeconds(PHONE.tileHeight, PHONE, GAMEPLAY_CONFIG.fallDuration);
+  const goneHit = findTileAt(lateEngine, PHONE, lateSpot.x, PHONE.height - 4, 3 + EXIT + 0.1);
+  check(
+    "hit detection follows the tile past the line and stops at the edge of the field",
+    lateHit?.id === "evt-0001" && goneHit === null,
+    `tappable 500 ms late, not tappable once the body has left the ${PHONE.height} px field`,
+  );
+
+  const duplicates = withBoard(makeChart([{ time: 3, lane: 0 }]));
+  const dupTile = duplicates.tiles[0];
+  const first = duplicates.pressTile(dupTile, 3);
+  const second = duplicates.pressTile(dupTile, 3.05);
+  const third = duplicates.pressTile(dupTile, 3.09);
+  check(
+    "duplicate inputs cannot score the same tile twice",
+    first.hit &&
+      !second.hit &&
+      !third.hit &&
+      duplicates.judged === 1 &&
+      duplicates.score === GAMEPLAY_CONFIG.scores.perfect,
+    `first press ${GAMEPLAY_CONFIG.scores.perfect} points, repeats refused`,
+  );
+
+  const rapid = withBoard(
+    makeChart([
+      { time: 3, lane: 0 },
+      { time: 3.02, lane: 3 },
+      { time: 3.04, lane: 1 },
+    ]),
+  );
+  const rapidHits = rapid.tiles.map((entry) => rapid.pressTile(entry, entry.time));
+  check(
+    "rapid presses in different lanes all register",
+    rapidHits.every((result) => result.hit) &&
+      rapid.judged === 3 &&
+      rapid.maxCombo === 3 &&
+      rapid.counts.perfect === 3,
+    "three taps 20 ms apart in three lanes score and chain",
+  );
+
+  const overlapping = withBoard(
+    makeChart([
+      { time: 3, lane: 2 },
+      { time: 3.06, lane: 2 },
+    ]),
+  );
+  const overlapPoint = centreOf(3.03, 2, 3.03);
+  const nearest = findTileAt(overlapping, PHONE, overlapPoint.x, overlapPoint.y, 3.03);
+  check(
+    "overlapping bodies resolve to the nearest tile in time",
+    nearest !== null && Math.abs(nearest.time - 3.03) <= 0.03 && tilesAt(overlapping, PHONE, overlapPoint.x, overlapPoint.y, 3.03).length >= 1,
+    "the tile closest to the current song time wins",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Load: a dense chart, 20 s of frames and constant presses
+// ---------------------------------------------------------------------------
+{
+  const specs: EventSpec[] = [];
+  for (let index = 0; index < 900; index++) {
+    specs.push({ time: 0.5 + index * 0.05, lane: (index % 4) as Lane });
+  }
+  const chart = makeChart(specs, { duration: 46 });
+  const engine = withBoard(chart, PHONE);
+  const started = performance.now();
+  let presses = 0;
+  for (let frame = 0; frame < 1200; frame++) {
+    const time = 0.4 + frame / 60;
+    engine.tick(time);
+    if (frame % 3 === 0) {
+      const next = engine.tiles.find((tile) => !tile.judgement && Math.abs(tile.time - time) < 0.1);
+      if (next) {
+        const spot = centreOf(next.time, next.lane, time);
+        const found = findTileAt(engine, PHONE, spot.x, spot.y, time);
+        if (found && engine.pressTile(found, time).hit) presses++;
+      }
+    }
+  }
+  const elapsed = performance.now() - started;
+  engine.tick(60);
+  const snapshot = engine.snapshot();
+  check(
+    "a dense chart stays responsive frame after frame",
+    presses > 100 &&
+      snapshot.judged === 900 &&
+      snapshot.counts.miss + snapshot.counts.perfect + snapshot.counts.good > 500 &&
+      elapsed < 400,
+    `1200 ticks + ${presses} hit tests over 900 tiles in ${elapsed.toFixed(1)} ms (${(elapsed / 1200).toFixed(3)} ms per frame), 900 tiles resolved once`,
+  );
+
+  const exitWindow = maxExitSeconds(PHONE);
+  check(
+    "the visible-late window is bounded by geometry, not the graded window",
+    exitWindow > GAMEPLAY_CONFIG.timing.late * 3 &&
+      exitWindow < GAMEPLAY_CONFIG.fallDuration * 2,
+    `${(exitWindow * 1000).toFixed(0)} ms of visible time after the target (graded late window ${GAMEPLAY_CONFIG.timing.late * 1000} ms)`,
   );
 }
 
