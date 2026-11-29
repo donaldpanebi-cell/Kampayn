@@ -102,6 +102,12 @@ The bundled sample WAV is served as a static asset like any other file.
 - **Tap the tiles themselves.** Touch or click anywhere inside a falling tile, with a few pixels of
   slop around its edges; there are no lane pads and no key letters on screen. A tap is judged by
   the tile's timestamp and the audio clock.
+- **Multi-touch is first class.** Every contact is tracked by its own `pointerId` in a
+  framework-free registry, so two or three fingers can resolve different tiles in the same frame;
+  each pointer resolves at most one tile and a repeated `pointerdown` from a finger that is already
+  pressing is ignored. A pointerup, pointercancel, lost capture, window-level release, tab blur or
+  session reset all end the contact exactly once (holds included), so no finger can leave a press
+  or a hold stranded.
 - **Tap a tile while it is visible, not only on the line.** After the graded windows close a tile is
   still playable (graded Late, 22 points) until its whole body has left the bottom of the playfield;
   only then is it a miss, and only once.
@@ -447,7 +453,7 @@ Keyboard: `Delete`/`Backspace` removes the selected tile, `Ctrl/⌘ + Z` undoes 
   accents preserved, determinism, density/spacing/off-beat settings, distinct Easy/Hard charts,
   add/delete/lane/nudge edits and refusals, undo snapshots, statistics arithmetic, density buckets,
   JSON schema and CSV rows/values.
-- `npm run test:gameplay` — **67/67 checks**: hit-line placement and tile proportions at
+- `npm run test:gameplay` — **75/75 checks**: hit-line placement and tile proportions at
   360/390/430 px and desktop, hold-length scaling, spawn/visibility, exact hit-line sync at several
   fall speeds, the timing grade model, direct tile hit testing (anywhere in the body, edge
   tolerance, empty space, wrong lane, other tile not under the finger, overlapping bodies,
@@ -458,7 +464,12 @@ Keyboard: `Delete`/`Backspace` removes the selected tile, `Ctrl/⌘ + Z` undoes 
   progress from song time, the progress-front geometry, single resolution, early release, dropped
   hold, pause/resume without drift, restart, hold-generation constraints, Easy/Hard pacing
   (Easy 61 vs Hard 104 on the test groove, Hard identical to Phase 3), 1200 frames plus 400 hit
-  tests over a 900-tile chart, edited-chart compatibility and the keyboard fallback.
+  tests over a 900-tile chart, edited-chart compatibility and the keyboard fallback, plus the
+  input-hardening pass: two and three simultaneous presses in different lanes scoring
+  independently at the same timestamp, mixed grades in one frame, a 240 ms same-lane pair where the
+  first hit never blocks the second, three rapid same-lane taps, and the pointer registry (one
+  press per pointer, duplicate `pointerdown` ignored, idempotent release, reuse after release,
+  session sweep).
 - `npm run typecheck`, `npm run lint`, `npm run build` — all clean; the static export includes the
   worker chunk.
 - Browser pass (Chromium, production-like dev server): loaded the sample, analysed it, generated
@@ -490,7 +501,18 @@ Keyboard: `Delete`/`Backspace` removes the selected tile, `Ctrl/⌘ + Z` undoes 
   the score still 0 and Resume continued it. Frame timing under 6× CPU throttling at 390×844:
   **16.75 ms average, p95 16.8 ms, 0.5% of frames over 25 ms**, against **37.6 ms average, p95
   50 ms, 97.9% over 25 ms** for the same scene on the Phase 4 build (94 vs 209 frames in the same
-  3.5 s window). No console errors.
+  3.5 s   window). No console errors.
+- Phase 4.2 browser pass (Chromium, CDP multi-touch with `Input.dispatchTouchEvent`): three
+  simultaneous touch points on three lanes scored **144 points = perfect 100 + late 22 + late 22**
+  with the score unchanged after release (no duplicate scoring), and two simultaneous points scored
+  `122 = perfect + late`. A full 0.7 s hold pressed with a touch resolved once to **122** (late
+  press 22 + full bonus 100); releasing one at ~50% resolved once to **57** (22 + a scaled 35
+  bonus). Pausing mid-hold left the score at 0 with progress frozen; lifting the finger while
+  paused resolved it once at the frozen time (80) and resuming continued from there. A
+  `touchCancel` mid-hold resolved that hold once, and the very next touch scored (+30), so no
+  pointer or hold stuck. Mouse click and the D key still scored after touch emulation was disabled,
+  and the 390×844 layout was unchanged (390×799 canvas, 98 px lanes, hit line at 66%, 43 px HUD, no
+  overflow). No console errors.
 - Phase 3 browser pass (Chromium, dev server): opened the gameplay preview from the Hard chart,
   saw both Easy (16) and Hard (49) tile counts on the ready screen, counted in and played; pressed
   D/F/J/K and the touch pads, scoring 2,380 with 16 perfect, 13 good and 20 misses over 49 judged
@@ -504,9 +526,13 @@ Keyboard: `Delete`/`Backspace` removes the selected tile, `Ctrl/⌘ + Z` undoes 
 
 Not tested: real commercial music (no licensed audio in the repo), MP3/OGG/FLAC decode on every
 browser (delegated to the browser decoder), Safari/Firefox specifics, tracks longer than a few
-minutes, and physical multi-touch on a real phone — the mobile checks used emulated viewports with
-mouse input, so finger latency and gesture behaviour are reasoned from `touch-action`/pointer
-handling rather than measured on hardware.
+minutes, and physical multi-touch on a real phone — simultaneous pointers were verified with CDP's
+touch emulation (`Input.dispatchTouchEvent`, two and three points at once) plus unit tests on the
+pointer registry, so finger latency, palm rejection and real digitiser quirks are reasoned from
+`touch-action`/Pointer Events handling rather than measured on hardware. Note also that the bundled
+sample chart has no two tiles at the same timestamp (minimum same-lane gap 383 ms, no cross-lane
+chord), so browser multi-touch was exercised on three different visible tiles at once rather than a
+musical chord; chords are covered by the engine tests.
 
 ## Known limitations
 

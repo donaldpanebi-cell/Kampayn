@@ -21,6 +21,7 @@ import {
 } from "../lib/game/clock";
 import { GameEngine } from "../lib/game/engine";
 import { findTileAt, tilesAt } from "../lib/game/hit";
+import { PointerRegistry } from "../lib/game/pointer";
 import { buildHoldPlan, isHoldEligible, type HoldPlan } from "../lib/game/holds";
 import {
   computeLayout,
@@ -1048,6 +1049,151 @@ console.log("Phase 4 rhythm gameplay\n");
     "overlapping bodies resolve to the nearest tile in time",
     nearest !== null && Math.abs(nearest.time - 3.03) <= 0.03 && tilesAt(overlapping, PHONE, overlapPoint.x, overlapPoint.y, 3.03).length >= 1,
     "the tile closest to the current song time wins",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Multi-touch: independent pointers, simultaneous hits, rapid same-lane taps
+// ---------------------------------------------------------------------------
+{
+  const two = withBoard(
+    makeChart([
+      { time: 3, lane: 0 },
+      { time: 3, lane: 2 },
+    ]),
+  );
+  const [left, right] = two.tiles;
+  const first = two.pressTile(left, 3);
+  const second = two.pressTile(right, 3);
+  check(
+    "two simultaneous presses in different lanes score independently",
+    first.hit &&
+      second.hit &&
+      first.tile?.id !== second.tile?.id &&
+      two.judged === 2 &&
+      two.score === GAMEPLAY_CONFIG.scores.perfect * 2 &&
+      two.counts.perfect === 2 &&
+      two.maxCombo === 2,
+    `two fingers on one timestamp award ${two.score} points and a 2× combo`,
+  );
+
+  const three = withBoard(
+    makeChart([
+      { time: 4, lane: 0 },
+      { time: 4, lane: 1 },
+      { time: 4, lane: 3 },
+    ]),
+  );
+  const chords = three.tiles.map((tile) => three.pressTile(tile, 4));
+  check(
+    "three simultaneous presses in different lanes all register",
+    chords.every((result) => result.hit) &&
+      three.judged === 3 &&
+      three.score === GAMEPLAY_CONFIG.scores.perfect * 3 &&
+      three.maxCombo === 3,
+    `${three.score} points from a three-finger chord, no press dropped`,
+  );
+
+  const mixed = withBoard(
+    makeChart([
+      { time: 5, lane: 0 },
+      { time: 5, lane: 2 },
+    ]),
+  );
+  const mixedFirst = mixed.pressTile(mixed.tiles[0], 5.06);
+  const mixedSecond = mixed.pressTile(mixed.tiles[1], 5.0);
+  check(
+    "simultaneous presses keep their own timing grade",
+    mixedFirst.judgement === "good" &&
+      mixedSecond.judgement === "perfect" &&
+      mixed.tiles[0].points === GAMEPLAY_CONFIG.scores.good &&
+      mixed.tiles[1].points === GAMEPLAY_CONFIG.scores.perfect,
+    `good ${mixedFirst.tile?.points} + perfect ${mixedSecond.tile?.points} in one frame`,
+  );
+
+  // Same-lane back-to-back tiles, as close as the chart generator allows.
+  const lane = withBoard(
+    makeChart([
+      { time: 3, lane: 1 },
+      { time: 3.24, lane: 1 },
+    ]),
+  );
+  const [near, next] = lane.tiles;
+  const nearHit = lane.pressTile(near, 3);
+  const nextSpot = centreOf(next.time, 1, 3.12);
+  const foundNext = findTileAt(lane, PHONE, nextSpot.x, nextSpot.y, 3.12);
+  const nextHit = foundNext ? lane.pressTile(foundNext, 3.24) : null;
+  check(
+    "a hit tile never blocks the next tile in the same lane",
+    nearHit.hit &&
+      foundNext?.id === next.id &&
+      nextHit?.hit === true &&
+      lane.judged === 2 &&
+      lane.counts.perfect === 2,
+    "tile one is consumed, tile two is found under the finger 240 ms later",
+  );
+
+  const rapidSameLane = withBoard(
+    makeChart([
+      { time: 2, lane: 2 },
+      { time: 2.2, lane: 2 },
+      { time: 2.4, lane: 2 },
+    ]),
+  );
+  const rapidResults = [];
+  for (const tile of rapidSameLane.tiles) {
+    const spot = centreOf(tile.time, 2, tile.time);
+    const found = findTileAt(rapidSameLane, PHONE, spot.x, spot.y, tile.time);
+    rapidResults.push(found ? rapidSameLane.pressTile(found, tile.time).hit : false);
+  }
+  check(
+    "rapid repeated taps in one lane all land",
+    rapidResults.every(Boolean) &&
+      rapidSameLane.judged === 3 &&
+      rapidSameLane.counts.miss === 0 &&
+      rapidSameLane.maxCombo === 3,
+    "three taps 200 ms apart in the same lane, no input swallowed",
+  );
+}
+
+{
+  // Pointer registry: one press per pointer, releases are idempotent.
+  const chart = makeChart([{ time: 3, lane: 0 }]);
+  const tile = new GameEngine(chart).tiles[0];
+  const registry = new PointerRegistry();
+
+  const begun = registry.begin(7, "tap", tile, 3);
+  const duplicate = registry.begin(7, "tap", tile, 3.01);
+  const other = registry.begin(8, "hold", tile, 3.02);
+  check(
+    "each pointer can resolve only one press at a time",
+    begun !== null &&
+      duplicate === null &&
+      other !== null &&
+      registry.size === 2 &&
+      registry.has(7) &&
+      registry.has(8),
+    "a duplicate pointerdown is ignored while a second finger is tracked independently",
+  );
+
+  const released = registry.end(7);
+  const releasedAgain = registry.end(7);
+  const rebound = registry.begin(7, "tap", tile, 3.2);
+  check(
+    "releases are clean and the pointer can press again",
+    released?.pointerId === 7 &&
+      releasedAgain === null &&
+      rebound !== null &&
+      registry.get(7)?.at === 3.2 &&
+      registry.holds().length === 1,
+    "a lifted finger is forgotten once, then reusable for the next tile",
+  );
+
+  registry.clear();
+  check(
+    "a session reset sweeps every pointer",
+    registry.size === 0 && registry.ids().length === 0 && registry.holds().length === 0,
+    "restart/exit cannot leave a press or a hold registered",
   );
 }
 

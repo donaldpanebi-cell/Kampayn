@@ -20,6 +20,7 @@ import {
   tileLength,
   type BoardLayout,
 } from "@/lib/game/layout";
+import { PointerRegistry } from "@/lib/game/pointer";
 import type { GameEffect, GameSnapshot, GameTile, Judgement } from "@/lib/game/types";
 
 type Phase = "ready" | "countdown" | "playing" | "paused" | "complete";
@@ -41,11 +42,6 @@ interface GameResult {
   songName: string;
   duration: number;
   totalTiles: number;
-}
-
-interface HoldSession {
-  pointerId: number;
-  tile: GameTile;
 }
 
 const DIFFICULTY_LABEL: Record<ChartDifficulty, string> = { easy: "Easy", hard: "Hard" };
@@ -79,7 +75,7 @@ export function GameplayPreview({
   const countdownStartRef = useRef(0);
   const pausedTimeRef = useRef(0);
   const finishedRef = useRef(false);
-  const holdsRef = useRef<HoldSession[]>([]);
+  const pointersRef = useRef(new PointerRegistry());
   const progressFillRef = useRef<HTMLSpanElement | null>(null);
   const progressTimeRef = useRef<HTMLSpanElement | null>(null);
   const progressLabelRef = useRef<string>("");
@@ -164,7 +160,7 @@ export function GameplayPreview({
     if (!engine || finishedRef.current) return;
     finishedRef.current = true;
     engine.finish();
-    holdsRef.current = [];
+    pointersRef.current.clear();
     const snapshot = engine.snapshot();
     setHud(snapshot);
     setResult({
@@ -219,7 +215,7 @@ export function GameplayPreview({
       engineRef.current = engine;
       applyExitDelay();
       effectsRef.current = [];
-      holdsRef.current = [];
+      pointersRef.current.clear();
       finishedRef.current = false;
       pausedTimeRef.current = 0;
       setError(null);
@@ -263,7 +259,7 @@ export function GameplayPreview({
 
   const exit = useCallback(() => {
     getAudio()?.pause();
-    holdsRef.current = [];
+    pointersRef.current.clear();
     onExit();
   }, [getAudio, onExit]);
 
@@ -288,34 +284,59 @@ export function GameplayPreview({
     [pushEffect],
   );
 
-  const releaseHold = useCallback(
-    (pointerId: number) => {
+  /** Resolve a held tile once, whatever ended the contact. */
+  const releaseHoldTile = useCallback(
+    (tile: GameTile) => {
       const engine = engineRef.current;
-      const index = holdsRef.current.findIndex((session) => session.pointerId === pointerId);
-      if (index < 0) return;
-      const [session] = holdsRef.current.splice(index, 1);
       if (!engine) return;
       const audio = getAudio();
       const atTime = audio ? audio.currentTime : engine.songTime;
-      const outcome = engine.release(session.tile, atTime);
+      const outcome = engine.release(tile, atTime);
       if (!outcome) return;
       if (outcome.completed) {
-        pushEffect(session.tile.lane, "hold", outcome.judgement);
+        pushEffect(tile.lane, "hold", outcome.judgement);
       } else if (outcome.judgement === "miss") {
-        pushEffect(session.tile.lane, "miss", "miss");
+        pushEffect(tile.lane, "miss", "miss");
       } else {
         // Letting go early keeps the press grade but has to read as a break.
-        pushEffect(session.tile.lane, "break", null);
+        pushEffect(tile.lane, "break", null);
       }
       setHud(engine.snapshot());
     },
     [getAudio, pushEffect],
   );
 
+  /**
+   * End one contact. Safe to call more than once and from any event source
+   * (pointerup, pointercancel, lostpointercapture, a window listener or a
+   * session reset), so a finger can never leave a hold or a press registered.
+   */
+  const finishPointer = useCallback(
+    (pointerId: number) => {
+      const canvas = canvasRef.current;
+      if (canvas && canvas.hasPointerCapture(pointerId)) {
+        try {
+          canvas.releasePointerCapture(pointerId);
+        } catch {
+          /* the capture is already gone */
+        }
+      }
+      const press = pointersRef.current.end(pointerId);
+      if (!press || press.mode !== "hold") return;
+      releaseHoldTile(press.tile);
+    },
+    [releaseHoldTile],
+  );
+
   const handlePointerDown = useCallback(
     (event: React.PointerEvent<HTMLCanvasElement>) => {
       if (phaseRef.current !== "playing") return;
-      if (event.button !== undefined && event.button > 0) return;
+      // Every touch and pen contact presses; only the primary mouse button does.
+      if (event.pointerType === "mouse" && event.button !== 0) return;
+      // A second pointerdown for a finger that is already pressing is a
+      // duplicate event, not a new input: one press per pointer until release.
+      if (pointersRef.current.has(event.pointerId)) return;
+
       const engine = engineRef.current;
       const canvas = canvasRef.current;
       const layout = layoutRef.current;
@@ -324,22 +345,33 @@ export function GameplayPreview({
 
       event.preventDefault();
       const rect = canvas.getBoundingClientRect();
-      const x = event.clientX - rect.left;
-      const y = event.clientY - rect.top;
       const songTime = audio.currentTime;
-      const tile = findTileAt(engine, layout, x, y, songTime, GAMEPLAY_CONFIG);
+      const tile = findTileAt(
+        engine,
+        layout,
+        event.clientX - rect.left,
+        event.clientY - rect.top,
+        songTime,
+        GAMEPLAY_CONFIG,
+      );
       if (!tile) return;
 
-      if (holdsRef.current.some((session) => session.pointerId === event.pointerId)) return;
       const result = engine.pressTile(tile, songTime);
       reportPress(engine, result);
-      if (result.holdStarted && result.tile) {
-        holdsRef.current.push({ pointerId: event.pointerId, tile: result.tile });
-        try {
-          canvas.setPointerCapture(event.pointerId);
-        } catch {
-          /* capture is a nicety; pointerup on the canvas still resolves the hold */
-        }
+      if (!result.hit || !result.tile) return;
+      pointersRef.current.begin(
+        event.pointerId,
+        result.holdStarted ? "hold" : "tap",
+        result.tile,
+        songTime,
+      );
+
+      // Capture every press, not only holds: the matching pointerup then comes
+      // back to this canvas even when the finger drifts over the HUD first.
+      try {
+        canvas.setPointerCapture(event.pointerId);
+      } catch {
+        /* the window-level listener still releases the pointer */
       }
     },
     [getAudio, reportPress],
@@ -347,13 +379,9 @@ export function GameplayPreview({
 
   const handlePointerUp = useCallback(
     (event: React.PointerEvent<HTMLCanvasElement>) => {
-      releaseHold(event.pointerId);
-      const canvas = canvasRef.current;
-      if (canvas && canvas.hasPointerCapture(event.pointerId)) {
-        canvas.releasePointerCapture(event.pointerId);
-      }
+      finishPointer(event.pointerId);
     },
-    [releaseHold],
+    [finishPointer],
   );
 
   /** Optional desktop fallback: lane keys, only when nothing is being held. */
@@ -507,6 +535,31 @@ export function GameplayPreview({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [phase, resume]);
+
+  // Contacts can end anywhere: the browser may cancel a pointer, capture may be
+  // lost mid-hold, or the finger may lift over the HUD. Listening on the window
+  // guarantees the release is handled, and contacts that vanish with the tab
+  // are swept instead of leaving a hold active.
+  useEffect(() => {
+    if (phase !== "playing" && phase !== "paused") return;
+    const sweep = () => {
+      for (const pointerId of pointersRef.current.ids()) finishPointer(pointerId);
+    };
+    const onRelease = (event: PointerEvent) => finishPointer(event.pointerId);
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") sweep();
+    };
+    window.addEventListener("pointerup", onRelease, true);
+    window.addEventListener("pointercancel", onRelease, true);
+    window.addEventListener("blur", sweep);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.removeEventListener("pointerup", onRelease, true);
+      window.removeEventListener("pointercancel", onRelease, true);
+      window.removeEventListener("blur", sweep);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [phase, finishPointer]);
 
   // The audio element's own end event also completes the run.
   useEffect(() => {
