@@ -42,6 +42,11 @@ export interface HoldConfig {
   minCompletion: number;
   /** Completion share from which the press grade is kept. */
   fullCompletion: number;
+  /**
+   * A late grab needs this share of the hold still ahead of it, otherwise the
+   * press is refused (the tile stays playable, it is just too short to hold).
+   */
+  minGrabRemaining: number;
 }
 
 export interface GameplayConfig {
@@ -62,6 +67,11 @@ export interface GameplayConfig {
   /** Seconds of song after the last allowed event before completion is forced. */
   completionTail: number;
   lanes: LaneBinding[];
+  /** Extra slop around a tile's drawn body when hit testing, in CSS pixels. */
+  input: {
+    horizontalTolerance: number;
+    verticalTolerance: number;
+  };
   effects: {
     /** How long a judgement flash stays visible, in ms. */
     judgementMs: number;
@@ -103,6 +113,7 @@ export const GAMEPLAY_CONFIG: GameplayConfig = {
     bonus: 100,
     minCompletion: 0.35,
     fullCompletion: 0.92,
+    minGrabRemaining: 0.25,
   },
   countdown: 3,
   completionTail: 0,
@@ -112,6 +123,7 @@ export const GAMEPLAY_CONFIG: GameplayConfig = {
     { codes: ["KeyJ", "ArrowUp"], label: "L3" },
     { codes: ["KeyK", "ArrowRight"], label: "L4" },
   ],
+  input: { horizontalTolerance: 8, verticalTolerance: 10 },
   effects: { judgementMs: 560, hitMs: 380, laneFlashMs: 170, missMs: 460, holdMs: 620 },
   dimensions: {
     maxBoardWidth: 520,

@@ -91,7 +91,7 @@ export interface HoldOutcome {
 export interface GameEffect {
   id: number;
   lane: Lane;
-  type: "hit" | "miss" | "hold" | "press";
+  type: "hit" | "miss" | "hold" | "press" | "break";
   judgement: Judgement | null;
   /** performance.now() timestamp. */
   at: number;
