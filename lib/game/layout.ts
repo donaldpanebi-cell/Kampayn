@@ -1,19 +1,29 @@
 import type { Lane } from "@/lib/chart/types";
 import { GAMEPLAY_CONFIG, type GameplayConfig } from "./config";
+import type { TileKind } from "./types";
 
 /**
- * Board geometry shared by the canvas renderer and the geometry tests.
+ * Board geometry shared by the canvas renderer and the hit tests.
  * All values are CSS pixels.
+ *
+ * A tile's *bottom edge* is its leading edge: it sits exactly on the hit line
+ * at the tile's target timestamp. Long tiles therefore extend upwards from the
+ * line, which is what gives the playfield its tall, readable feel.
  */
 export interface BoardLayout {
   width: number;
   height: number;
   laneWidth: number;
+  /** Normal tile length (the visual body of a hold is longer). */
   tileHeight: number;
-  tileGap: number;
-  /** Distance from the top of the board to the hit line's y position. */
+  tileWidth: number;
+  /** Distance from the top of the board down to the hit line. */
   hitLineY: number;
-  /** Vertical distance a tile centre travels between spawn and the hit line. */
+  /** Field height above the hit line; also the distance travelled per fall. */
+  fieldHeight: number;
+  /** Pixels travelled per second at the configured fall duration. */
+  pxPerSecond: number;
+  /** Kept for callers that reason about the old field name. */
   travel: number;
 }
 
@@ -22,8 +32,10 @@ export interface TileRect {
   y: number;
   width: number;
   height: number;
+  /** y of the tile's leading (bottom) edge. */
+  bottomY: number;
   centerY: number;
-  /** 0 at spawn, 1 exactly on the hit line. */
+  /** 0 when the leading edge enters the top of the field, 1 on the hit line. */
   progress: number;
   visible: boolean;
 }
@@ -33,36 +45,53 @@ export function computeLayout(
   height: number,
   config: GameplayConfig = GAMEPLAY_CONFIG,
 ): BoardLayout {
-  const safeWidth = Math.max(1, width);
+  const safeWidth = Math.max(1, Math.min(config.dimensions.maxBoardWidth, width));
   const safeHeight = Math.max(1, height);
   const laneWidth = safeWidth / config.lanes.length;
+
+  // Keep some room underneath the hit line for hit effects, and never let the
+  // line fall below 52% of the board on very short viewports.
+  const desired = safeHeight * config.dimensions.hitLineRatio;
+  const hitLineY = Math.max(safeHeight * 0.52, Math.min(desired, safeHeight - 88));
+
   const tileHeight = Math.max(
     config.dimensions.minTileHeight,
-    Math.min(config.dimensions.maxTileHeight, laneWidth * config.dimensions.tileHeightRatio),
+    Math.min(config.dimensions.maxTileHeight, hitLineY * config.dimensions.normalTileRatio),
   );
-  const tileGap = Math.min(config.dimensions.maxLaneGap, laneWidth * config.dimensions.laneGapRatio);
-  const inset = Math.min(
-    config.dimensions.hitLineInset,
-    Math.max(40, safeHeight * 0.3),
+  const tileWidth = Math.max(
+    Math.min(config.dimensions.minTileWidth, laneWidth - 4),
+    Math.min(laneWidth - 4, laneWidth * config.dimensions.tileWidthRatio),
   );
-  const hitLineY = safeHeight - inset;
+
   return {
     width: safeWidth,
     height: safeHeight,
     laneWidth,
     tileHeight,
-    tileGap,
+    tileWidth,
     hitLineY,
-    travel: hitLineY + tileHeight / 2,
+    fieldHeight: hitLineY,
+    travel: hitLineY,
+    pxPerSecond: hitLineY / Math.max(0.2, config.fallDuration),
   };
+}
+
+/** Visual length of a tile: normal tiles are fixed, holds scale with time. */
+export function tileLength(
+  kind: TileKind,
+  holdDuration: number,
+  layout: BoardLayout,
+): number {
+  if (kind !== "hold" || holdDuration <= 0) return layout.tileHeight;
+  return Math.max(layout.tileHeight * 1.4, holdDuration * layout.pxPerSecond);
 }
 
 /**
  * Project a tile onto the board for a given song time.
  *
- * progress = 1 - (target - songTime) / fallDuration, so a tile is exactly on
- * the hit line (centerY === hitLineY) at its target timestamp and independent
- * of any frame timing.
+ * progress = 1 - (target - songTime) / fallDuration, so a tile's leading edge
+ * is exactly on the hit line (bottomY === hitLineY) at its target timestamp and
+ * independent of any frame timing.
  */
 export function tileRect(
   targetTime: number,
@@ -70,18 +99,20 @@ export function tileRect(
   lane: Lane,
   fallDuration: number,
   layout: BoardLayout,
+  length: number = layout.tileHeight,
 ): TileRect {
   const progress = 1 - (targetTime - songTime) / fallDuration;
-  const centerY = layout.hitLineY - (1 - progress) * layout.travel;
-  const width = Math.max(4, layout.laneWidth - layout.tileGap);
+  const bottomY = progress * layout.fieldHeight;
+  const y = bottomY - length;
   return {
-    x: lane * layout.laneWidth + layout.tileGap / 2,
-    y: centerY - layout.tileHeight / 2,
-    width,
-    height: layout.tileHeight,
-    centerY,
+    x: lane * layout.laneWidth + (layout.laneWidth - layout.tileWidth) / 2,
+    y,
+    width: layout.tileWidth,
+    height: length,
+    bottomY,
+    centerY: bottomY - length / 2,
     progress,
-    visible: progress >= 0 && progress <= 1.08,
+    visible: progress >= 0 && bottomY <= layout.height + 4 && y < layout.height,
   };
 }
 
@@ -91,5 +122,5 @@ export function isTileVisible(
   fallDuration: number,
 ): boolean {
   const progress = 1 - (targetTime - songTime) / fallDuration;
-  return progress >= 0 && progress <= 1.08;
+  return progress >= 0 && progress <= 1.25;
 }

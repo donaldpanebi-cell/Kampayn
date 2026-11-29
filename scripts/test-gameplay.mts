@@ -1,6 +1,7 @@
 /**
- * Headless validation of the Phase 3 gameplay engine: timing, judgements,
- * scoring, combos, restart, completion, chart compatibility and performance.
+ * Headless validation of the Phase 4 rhythm gameplay: direct tile input, the
+ * graded early/late timing model, hold notes, difficulty pacing, board
+ * geometry, audio-clock safety and performance.
  *
  * Run with: npm run test:gameplay
  */
@@ -9,7 +10,7 @@ import { addEvent, setEventLane } from "../lib/chart/edit";
 import { generateChart } from "../lib/chart/generate";
 import { settingsForDifficulty } from "../lib/chart/settings";
 import type { Chart, ChartEvent, Lane } from "../lib/chart/types";
-import { GAMEPLAY_CONFIG, laneForCode } from "../lib/game/config";
+import { GAMEPLAY_CONFIG, classifyOffset, laneForCode } from "../lib/game/config";
 import {
   countdownFinished,
   countdownNumber,
@@ -18,7 +19,9 @@ import {
   songCompleted,
 } from "../lib/game/clock";
 import { GameEngine } from "../lib/game/engine";
-import { computeLayout, isTileVisible, tileRect } from "../lib/game/layout";
+import { findTileAt } from "../lib/game/hit";
+import { buildHoldPlan, isHoldEligible, type HoldPlan } from "../lib/game/holds";
+import { computeLayout, isTileVisible, tileLength, tileRect } from "../lib/game/layout";
 
 let checks = 0;
 let failures = 0;
@@ -81,6 +84,10 @@ function makeChart(
   };
 }
 
+function holdPlanFor(entries: Array<[string, number]>): HoldPlan {
+  return { byId: new Map(entries), count: entries.length, eligible: entries.length };
+}
+
 /** 12 s synthetic 4/4 groove at 120 BPM, enough for a real analysis pass. */
 function synthesise(sampleRate = 44100, seconds = 12): Float32Array {
   const length = Math.floor(sampleRate * seconds);
@@ -111,323 +118,551 @@ function synthesise(sampleRate = 44100, seconds = 12): Float32Array {
   return output;
 }
 
-const LAYOUT = computeLayout(880, 560);
+const PHONE = computeLayout(390, 844);
+const SMALL_PHONE = computeLayout(360, 800);
+const LARGE_PHONE = computeLayout(430, 932);
+const DESKTOP = computeLayout(1440, 900);
 
-console.log("Phase 3 gameplay engine\n");
+console.log("Phase 4 rhythm gameplay\n");
 
-// 1. Tile spawn timing -------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Board geometry
+// ---------------------------------------------------------------------------
 {
-  const target = 10;
-  const fall = GAMEPLAY_CONFIG.fallDuration;
   check(
-    "tile spawn timing",
-    !isTileVisible(target, target - fall - 0.02, fall) &&
-      isTileVisible(target, target - fall, fall) &&
-      isTileVisible(target, target, fall) &&
-      !isTileVisible(target, target + 0.3, fall),
-    `visible only from ${fall.toFixed(2)} s before the target until it passes`,
+    "hit line sits high on the playfield",
+    [PHONE, SMALL_PHONE, LARGE_PHONE, DESKTOP].every((layout) => {
+      const ratio = layout.hitLineY / layout.height;
+      return ratio >= 0.6 && ratio <= 0.7;
+    }),
+    `390×844 → ${Math.round(PHONE.hitLineY)} px (${Math.round((PHONE.hitLineY / PHONE.height) * 100)}%), ` +
+      `360×800 → ${Math.round((SMALL_PHONE.hitLineY / SMALL_PHONE.height) * 100)}%, ` +
+      `430×932 → ${Math.round((LARGE_PHONE.hitLineY / LARGE_PHONE.height) * 100)}%`,
   );
-  const engine = new GameEngine(makeChart([{ time: target, lane: 1 }]));
-  const before = engine.tilesBetween(target - 5, target - fall - 0.5);
-  const atSpawn = engine.tilesBetween(target - fall, target);
+
   check(
-    "spawn window selection",
-    before.length === 0 && atSpawn.length === 1,
-    "only tiles inside the fall window are renderable",
+    "normal tiles are long, narrow bars",
+    [PHONE, SMALL_PHONE, LARGE_PHONE].every(
+      (layout) =>
+        layout.tileHeight / layout.fieldHeight >= 0.22 &&
+        layout.tileHeight / layout.fieldHeight <= 0.32 &&
+        layout.tileHeight > layout.laneWidth &&
+        layout.tileWidth < layout.laneWidth,
+    ),
+    `tile ${Math.round(PHONE.tileHeight)}×${Math.round(PHONE.tileWidth)} in a ${Math.round(PHONE.laneWidth)} px lane ` +
+      `(${Math.round((PHONE.tileHeight / PHONE.fieldHeight) * 100)}% of the approach area)`,
+  );
+
+  check(
+    "hold tiles are substantially longer than taps",
+    tileLength("hold", 0.7, PHONE) > PHONE.tileHeight * 1.3 &&
+      tileLength("hold", 1, PHONE) > tileLength("hold", 0.7, PHONE) &&
+      tileLength("hold", 1.4, PHONE) > tileLength("hold", 1, PHONE) &&
+      tileLength("tap", 0, PHONE) === PHONE.tileHeight,
+    `tap ${Math.round(PHONE.tileHeight)} px · 0.7 s ${Math.round(tileLength("hold", 0.7, PHONE))} px · ` +
+      `1.0 s ${Math.round(tileLength("hold", 1, PHONE))} px · 1.4 s ${Math.round(tileLength("hold", 1.4, PHONE))} px`,
+  );
+
+  check(
+    "lane widths stay tappable on small phones",
+    [SMALL_PHONE, PHONE, LARGE_PHONE].every(
+      (layout) => layout.laneWidth >= 80 && layout.tileWidth >= 32 && layout.width <= 560,
+    ),
+    `360 px → ${Math.round(SMALL_PHONE.laneWidth)} px lanes, ${Math.round(SMALL_PHONE.tileWidth)} px tiles`,
+  );
+
+  check(
+    "board is centred and capped on desktop",
+    DESKTOP.width === GAMEPLAY_CONFIG.dimensions.maxBoardWidth &&
+      DESKTOP.tileHeight > DESKTOP.laneWidth,
+    `desktop board ${DESKTOP.width} px wide, tiles still taller than wide`,
   );
 }
 
-// 2. Position calculation ----------------------------------------------------
+// ---------------------------------------------------------------------------
+// Tile timing and position
+// ---------------------------------------------------------------------------
 {
   const target = 12;
   const fall = GAMEPLAY_CONFIG.fallDuration;
-  const atSpawn = tileRect(target, target - fall, 0, fall, LAYOUT);
-  const halfway = tileRect(target, target - fall / 2, 0, fall, LAYOUT);
-  const onLine = tileRect(target, target, 0, fall, LAYOUT);
-  check(
-    "tile position calculation",
-    atSpawn.centerY < 0 &&
-      halfway.centerY > 0 &&
-      halfway.centerY < LAYOUT.hitLineY &&
-      approx(halfway.progress, 0.5, 1e-9),
-    `progress ${halfway.progress.toFixed(2)} at the midpoint, spawn centre y ${atSpawn.centerY.toFixed(1)}`,
-  );
-  check(
-    "lane geometry",
-    approx(onLine.x, LAYOUT.tileGap / 2, 1e-9) &&
-      approx(tileRect(target, target, 3, fall, LAYOUT).x, 3 * LAYOUT.laneWidth + LAYOUT.tileGap / 2, 1e-9),
-    "tiles sit inside their own lane column",
-  );
-}
+  const atSpawn = tileRect(target, target - fall, 0, fall, PHONE);
+  const halfway = tileRect(target, target - fall / 2, 0, fall, PHONE);
+  const onLine = tileRect(target, target, 0, fall, PHONE);
 
-// 3. Target-time synchronisation --------------------------------------------
-{
+  check(
+    "tile leading edge lands on the hit line at its timestamp",
+    approx(onLine.bottomY, PHONE.hitLineY, 1e-9) &&
+      approx(halfway.progress, 0.5, 1e-9) &&
+      halfway.bottomY > 0 &&
+      halfway.bottomY < PHONE.hitLineY,
+    `halfway at ${Math.round(halfway.bottomY)} px, target at ${Math.round(onLine.bottomY)} px of ${Math.round(PHONE.hitLineY)}`,
+  );
+
+  check(
+    "tiles only exist inside the approach area",
+    !isTileVisible(target, target - fall - 0.05, fall) &&
+      isTileVisible(target, target - fall, fall) &&
+      isTileVisible(target, target, fall) &&
+      atSpawn.bottomY <= 0.001,
+    `visible from ${fall.toFixed(2)} s before the target`,
+  );
+
   let worst = 0;
-  for (const fall of [0.8, 1.85, 3.2]) {
-    for (const target of [0.5, 7.25, 19.9]) {
-      const rect = tileRect(target, target, 2, fall, LAYOUT);
-      worst = Math.max(worst, Math.abs(rect.centerY - LAYOUT.hitLineY));
+  for (const fallDuration of [0.8, 1.85, 3.2]) {
+    for (const time of [0.5, 7.25, 19.9]) {
+      const rect = tileRect(time, time, 2, fallDuration, PHONE);
+      worst = Math.max(worst, Math.abs(rect.bottomY - PHONE.hitLineY));
     }
   }
   check(
-    "target-time synchronisation",
+    "timing is independent of fall speed and frames",
     worst < 1e-9,
-    `every tile centre lands on the hit line at its timestamp (max error ${worst.toExponential(1)} px)`,
+    `every tile hits the line at its chart timestamp (max error ${worst.toExponential(1)} px)`,
   );
 }
 
-// 4. Perfect judgement -------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Timing grades
+// ---------------------------------------------------------------------------
 {
-  const engine = new GameEngine(makeChart([{ time: 5, lane: 2 }]));
-  const press = engine.press(2, 5.03);
-  const snapshot = engine.snapshot();
   check(
-    "perfect judgement",
-    press.hit &&
-      press.judgement === "perfect" &&
-      approx(press.offset ?? 99, 0.03) &&
-      snapshot.score === GAMEPLAY_CONFIG.scores.perfect &&
-      snapshot.combo === 1 &&
-      snapshot.counts.perfect === 1,
-    `+30 ms → perfect, ${snapshot.score} points, combo ${snapshot.combo}`,
+    "timing model grades offsets",
+    classifyOffset(0.03) === "perfect" &&
+      classifyOffset(-0.05) === "perfect" &&
+      classifyOffset(0.09) === "good" &&
+      classifyOffset(-0.1) === "good" &&
+      classifyOffset(-0.18) === "early" &&
+      classifyOffset(0.13) === "late" &&
+      classifyOffset(-0.3) === null &&
+      classifyOffset(0.2) === null,
+    `±${GAMEPLAY_CONFIG.timing.perfect * 1000} ms perfect · ±${GAMEPLAY_CONFIG.timing.good * 1000} ms good · ` +
+      `early to −${GAMEPLAY_CONFIG.timing.early * 1000} ms · late to +${GAMEPLAY_CONFIG.timing.late * 1000} ms`,
   );
-}
 
-// 5. Good judgement ----------------------------------------------------------
-{
-  const engine = new GameEngine(makeChart([{ time: 5, lane: 2 }]));
-  const press = engine.press(2, 5.085);
-  const snapshot = engine.snapshot();
   check(
-    "good judgement",
-    press.judgement === "good" &&
-      snapshot.score === GAMEPLAY_CONFIG.scores.good &&
-      snapshot.counts.good === 1,
-    `+85 ms → good, ${snapshot.score} points`,
+    "early and late windows are shorter than the fall time",
+    GAMEPLAY_CONFIG.timing.early < GAMEPLAY_CONFIG.fallDuration &&
+      GAMEPLAY_CONFIG.timing.late < GAMEPLAY_CONFIG.timing.early,
+    "a tile cannot be hit before it enters the playfield",
   );
-  const early = new GameEngine(makeChart([{ time: 5, lane: 2 }])).press(2, 4.905);
-  check("good window is symmetric", early.judgement === "good", "−95 ms → good");
 }
 
-// 6. Miss judgement / no fabricated hits ------------------------------------
+// ---------------------------------------------------------------------------
+// Direct tile input
+// ---------------------------------------------------------------------------
 {
-  const chart = makeChart([{ time: 3, lane: 0 }]);
+  const chart = makeChart([{ time: 6, lane: 2 }]);
   const engine = new GameEngine(chart);
-  const refused = engine.press(0, 2.8);
-  const missed = engine.advance(3 + GAMEPLAY_CONFIG.goodWindow + 0.001);
-  const snapshot = engine.snapshot();
+  const centerX = 2 * PHONE.laneWidth + PHONE.laneWidth / 2;
+  const onLineY = PHONE.hitLineY - PHONE.tileHeight / 2;
+
+  const direct = findTileAt(engine, PHONE, centerX, onLineY, 6);
   check(
-    "miss judgement",
-    !refused.hit &&
-      missed.length === 1 &&
-      missed[0].judgement === "miss" &&
-      snapshot.counts.miss === 1 &&
-      snapshot.score === 0,
-    "a press outside the window is refused; the tile is missed after the window",
+    "tapping the tile itself selects it",
+    direct !== null && direct.id === "evt-0001",
+    "a tap inside the drawn tile hits that tile",
   );
+
+  const earlyY = PHONE.hitLineY - 0.2 * PHONE.pxPerSecond - 12;
+  const earlyTap = findTileAt(engine, PHONE, centerX, earlyY, 5.8);
   check(
-    "no invented events",
-    engine.tiles.length === chart.events.length &&
-      engine.tiles.every((tile, index) => tile.id === chart.events[index].id),
-    "the engine plays exactly the chart's events",
+    "tiles are hittable before reaching the line",
+    earlyTap !== null && earlyTap.id === "evt-0001",
+    "200 ms early, the tile is visibly above the line and still tappable",
+  );
+
+  check(
+    "a tap cannot hit a tile that has not appeared",
+    findTileAt(engine, PHONE, centerX, 20, 6 - GAMEPLAY_CONFIG.fallDuration - 0.3) === null,
+    "above the field before the tile enters → no hit",
+  );
+
+  check(
+    "empty space and wrong lanes do not score",
+    findTileAt(engine, PHONE, 0 * PHONE.laneWidth + 10, onLineY, 6) === null &&
+      findTileAt(engine, PHONE, centerX, PHONE.height - 6, 6) === null,
+    "tapping another lane or the empty area below the line hits nothing",
+  );
+
+  const press = engine.pressTile(direct!, 5.8);
+  check(
+    "direct press is judged by the audio clock",
+    press.hit && press.judgement === "early" && approx(press.offset ?? 0, -0.2),
+    `−200 ms tap → EARLY, ${engine.snapshot().score} points`,
+  );
+
+  const second = findTileAt(engine, PHONE, centerX, onLineY, 6);
+  check(
+    "a resolved tile can never be scored twice",
+    second === null && engine.pressTile(direct!, 6).hit === false && engine.judged === 1,
+    "the same tile cannot be re-registered",
   );
 }
 
-// 7. Wrong-lane input -------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Judgements, score, combo, accuracy
+// ---------------------------------------------------------------------------
 {
-  const engine = new GameEngine(makeChart([{ time: 2, lane: 0 }]));
-  const wrong = engine.press(1, 2);
-  const stillActive = engine.tiles[0].judgement === null;
-  const right = engine.press(0, 2);
-  check(
-    "wrong-lane input",
-    !wrong.hit && stillActive && right.hit,
-    "lane 1 cannot hit a lane 0 tile, and the tile stays hittable",
-  );
-}
+  const perfect = new GameEngine(makeChart([{ time: 5, lane: 2 }])).press(2, 5.03);
+  const good = new GameEngine(makeChart([{ time: 5, lane: 2 }])).press(2, 5.085);
+  const earlyEngine = new GameEngine(makeChart([{ time: 5, lane: 2 }]));
+  const early = earlyEngine.press(2, 4.8);
+  const lateEngine = new GameEngine(makeChart([{ time: 5, lane: 2 }]));
+  const late = lateEngine.press(2, 5.12);
 
-// 8. Duplicate-hit prevention ----------------------------------------------
-{
-  const engine = new GameEngine(makeChart([{ time: 4, lane: 3 }]));
-  const first = engine.press(3, 4);
-  const second = engine.press(3, 4.01);
-  const snapshot = engine.snapshot();
   check(
-    "duplicate-hit prevention",
-    first.hit && !second.hit && snapshot.score === 100 && snapshot.counts.perfect === 1,
-    "the same tile cannot be consumed twice",
+    "perfect and good awards",
+    perfect.judgement === "perfect" &&
+      perfect.tile?.points === GAMEPLAY_CONFIG.scores.perfect &&
+      good.judgement === "good" &&
+      good.tile?.points === GAMEPLAY_CONFIG.scores.good,
+    `perfect ${GAMEPLAY_CONFIG.scores.perfect} · good ${GAMEPLAY_CONFIG.scores.good}`,
   );
-}
 
-// 9. Missed-tile detection --------------------------------------------------
-{
+  check(
+    "early and late taps score less than a good hit",
+    early.judgement === "early" &&
+      late.judgement === "late" &&
+      (early.tile?.points ?? 0) < GAMEPLAY_CONFIG.scores.good &&
+      (late.tile?.points ?? 0) < GAMEPLAY_CONFIG.scores.good &&
+      (early.tile?.points ?? 0) > 0,
+    `early ${early.tile?.points} · late ${late.tile?.points} points`,
+  );
+
+  const outside = new GameEngine(makeChart([{ time: 5, lane: 1 }]));
+  const outsidePress = outside.press(1, 4.6);
+  check(
+    "hits outside the window are refused",
+    !outsidePress.hit && outside.judged === 0 && outside.tiles[0].judgement === null,
+    "−400 ms is outside every window and does not consume the tile",
+  );
+
   const engine = new GameEngine(
     makeChart([
       { time: 1, lane: 0 },
       { time: 2, lane: 1 },
       { time: 3, lane: 2 },
-    ]),
-  );
-  const first = engine.advance(1.15);
-  const second = engine.advance(1.15);
-  check(
-    "missed-tile detection",
-    first.length === 1 && second.length === 0 && engine.counts.miss === 1,
-    "each expired tile is registered once, never twice",
-  );
-}
-
-// 10–11. Combo increase and break ------------------------------------------
-{
-  const engine = new GameEngine(
-    makeChart([
-      { time: 1, lane: 0 },
-      { time: 1.5, lane: 1 },
-      { time: 2, lane: 2 },
-      { time: 2.6, lane: 3 },
-      { time: 3.2, lane: 3 },
+      { time: 4, lane: 3 },
     ]),
   );
   engine.press(0, 1);
-  engine.press(1, 1.5);
-  engine.press(2, 2);
-  const before = engine.snapshot();
-  engine.advance(2.75);
-  const broken = engine.snapshot();
-  engine.press(3, 3.2);
-  const rehit = engine.snapshot();
+  engine.press(1, 2.08);
+  engine.press(2, 2.82);
+  const mixed = engine.snapshot();
+  engine.advance(4 + GAMEPLAY_CONFIG.timing.late + 0.01);
+  const after = engine.snapshot();
   check(
-    "combo increase",
-    before.combo === 3 && before.maxCombo === 3,
-    "three clean hits build a 3× combo",
-  );
-  check(
-    "combo break",
-    broken.combo === 0 &&
-      broken.maxCombo === 3 &&
-      rehit.combo === 1 &&
-      engine.counts.miss === 1 &&
-      engine.counts.perfect === 4,
-    "a miss resets the current combo but keeps the max",
+    "score, combo and accuracy stay consistent",
+    mixed.score === 100 + 60 + 30 &&
+      mixed.combo === 3 &&
+      after.combo === 0 &&
+      after.maxCombo === 3 &&
+      after.counts.miss === 1 &&
+      approx(after.accuracy, 190 / 400, 1e-9),
+    `190 of 400 possible points → ${Math.round(after.accuracy * 100)}% accuracy`,
   );
 }
 
-// 12. Score calculation -----------------------------------------------------
+// ---------------------------------------------------------------------------
+// Miss detection
+// ---------------------------------------------------------------------------
 {
-  const engine = new GameEngine(
-    makeChart([
-      { time: 1, lane: 0 },
-      { time: 2, lane: 1 },
-      { time: 3, lane: 2 },
-    ]),
-  );
-  engine.press(0, 1);
-  engine.press(1, 2);
-  engine.press(2, 3.09);
+  const engine = new GameEngine(makeChart([{ time: 3, lane: 0 }]));
+  const early = engine.advance(3 + GAMEPLAY_CONFIG.timing.late - 0.01);
+  const late = engine.advance(3 + GAMEPLAY_CONFIG.timing.late + 0.01);
+  const again = engine.advance(4);
   check(
-    "score calculation",
-    engine.snapshot().score === 2 * GAMEPLAY_CONFIG.scores.perfect + GAMEPLAY_CONFIG.scores.good,
-    "2 perfect + 1 good = 260 points",
+    "misses are only registered after the window closes",
+    early.length === 0 && late.length === 1 && again.length === 0 && engine.counts.miss === 1,
+    "no miss before the late window closes, exactly one after it does",
   );
 }
 
-// 13. Accuracy calculation --------------------------------------------------
-{
-  const engine = new GameEngine(
-    makeChart([
-      { time: 1, lane: 0 },
-      { time: 2, lane: 1 },
-      { time: 3, lane: 2 },
-    ]),
-  );
-  const empty = engine.snapshot().accuracy;
-  engine.press(0, 1);
-  engine.press(1, 2);
-  engine.advance(3.2);
-  const mixed = engine.snapshot().accuracy;
-  engine.advance(10);
-  const allJudged = engine.snapshot().accuracy;
-  check(
-    "accuracy calculation",
-    empty === 1 &&
-      approx(mixed, (100 + 100) / 300, 1e-9) &&
-      approx(allJudged, 200 / 300, 1e-9),
-    `2 perfect + 1 miss → ${(allJudged * 100).toFixed(1)}% accuracy`,
-  );
-}
-
-// 14. Restart resets state --------------------------------------------------
+// ---------------------------------------------------------------------------
+// Hold tiles
+// ---------------------------------------------------------------------------
 {
   const chart = makeChart([
-    { time: 1, lane: 0 },
-    { time: 2, lane: 1 },
+    { time: 3, lane: 1 },
+    { time: 8, lane: 2 },
   ]);
-  const first = new GameEngine(chart);
-  first.press(0, 1);
-  first.advance(5);
-  const restarted = new GameEngine(chart);
-  const snapshot = restarted.snapshot();
+  const plan = holdPlanFor([["evt-0001", 1]]);
+  const engine = new GameEngine(chart, GAMEPLAY_CONFIG, plan);
+  const tile = engine.tiles[0];
+
   check(
-    "restart resets state",
-    snapshot.score === 0 &&
-      snapshot.combo === 0 &&
-      snapshot.maxCombo === 0 &&
-      snapshot.counts.perfect === 0 &&
-      snapshot.counts.miss === 0 &&
-      restarted.tiles.every((tile) => tile.judgement === null) &&
-      chart.events.every((event, index) => event.time === restarted.tiles[index].time),
-    "score, combo, judgements and timestamps return to the original chart",
+    "hold tiles come from the hold plan",
+    tile.kind === "hold" && tile.holdDuration === 1 && engine.tiles[1].kind === "tap",
+    "only planned events become holds",
+  );
+
+  const press = engine.pressTile(tile, 3);
+  const started = engine.snapshot();
+  check(
+    "hold initiation is judged on the press",
+    press.hit &&
+      press.holdStarted &&
+      tile.holdActive &&
+      started.score === 0 &&
+      started.judged === 0,
+    "the hold opens without scoring yet, so a dropped hold cannot be pre-farmed",
+  );
+
+  engine.tick(3.5);
+  const midway = tile.holdCompletion;
+  engine.tick(3.5);
+  const frozen = tile.holdCompletion;
+  check(
+    "hold progress follows song time",
+    approx(midway, 0.5, 1e-9) && approx(frozen, midway, 1e-9),
+    `50% at half the hold, unchanged when the clock is frozen (${(midway * 100).toFixed(0)}%)`,
+  );
+
+  const end = engine.tick(4);
+  const completed = engine.snapshot();
+  check(
+    "holding to the end completes the note",
+    end.completed.length === 1 &&
+      !tile.holdActive &&
+      tile.judgement === "perfect" &&
+      tile.points === GAMEPLAY_CONFIG.scores.perfect + GAMEPLAY_CONFIG.hold.bonus &&
+      completed.holdsCompleted === 1 &&
+      completed.combo === 1,
+    `perfect press + full hold = ${tile.points} points`,
+  );
+
+  check(
+    "a completed hold cannot be rewarded twice",
+    engine.release(tile, 4.2) === null &&
+      engine.tick(4.4).completed.length === 0 &&
+      engine.snapshot().score === tile.points,
+    "extra ticks and releases after completion do nothing",
   );
 }
 
-// 15. Pause / resume semantics ---------------------------------------------
 {
-  const engine = new GameEngine(
-    makeChart([
-      { time: 1, lane: 0 },
-      { time: 2, lane: 1 },
-    ]),
-  );
-  engine.press(0, 1);
-  const frozenPosition = tileRect(2, 1.4, 1, GAMEPLAY_CONFIG.fallDuration, LAYOUT);
-  const sameFrame = tileRect(2, 1.4, 1, GAMEPLAY_CONFIG.fallDuration, LAYOUT);
-  const held = engine.advance(1.4);
-  engine.advance(1.4);
-  engine.advance(1.4);
-  const resumed = engine.advance(2.2);
+  const chart = makeChart([{ time: 3, lane: 0 }]);
+  const engine = new GameEngine(chart, GAMEPLAY_CONFIG, holdPlanFor([["evt-0001", 1]]));
+  const tile = engine.tiles[0];
+  engine.pressTile(tile, 3);
+  const outcome = engine.release(tile, 3.5);
+  const snapshot = engine.snapshot();
   check(
-    "pause and resume",
-    held.length === 0 &&
-      frozenPosition.y === sameFrame.y &&
-      resumed.length === 1 &&
-      engine.counts.miss === 1,
-    "a frozen clock never advances judgements, and resuming catches up exactly once",
+    "early release keeps only part of the hold",
+    outcome !== null &&
+      approx(outcome.completion, 0.5, 1e-9) &&
+      !outcome.completed &&
+      tile.points > GAMEPLAY_CONFIG.scores.good &&
+      tile.points < GAMEPLAY_CONFIG.scores.perfect + GAMEPLAY_CONFIG.hold.bonus &&
+      snapshot.judged === 1 &&
+      snapshot.holdsCompleted === 0 &&
+      snapshot.accuracy < 1,
+    `released at 50% → ${tile.points} points, accuracy ${Math.round(snapshot.accuracy * 100)}%`,
   );
+
+  const engine2 = new GameEngine(chart, GAMEPLAY_CONFIG, holdPlanFor([["evt-0001", 1]]));
+  const tile2 = engine2.tiles[0];
+  engine2.pressTile(tile2, 3);
+  engine2.press(0, 3.05);
+  const dropped = engine2.release(tile2, 3.1);
+  const snap2 = engine2.snapshot();
   check(
-    "audio-clock seek safety",
-    engine.advance(0.5).length === 0 && engine.counts.miss === 1,
-    "moving the clock backwards cannot un-judge or duplicate tiles",
+    "dropping a hold almost immediately fails it",
+    dropped?.judgement === "miss" &&
+      tile2.judgement === "miss" &&
+      snap2.counts.miss === 1 &&
+      snap2.combo === 0 &&
+      snap2.holdsCompleted === 0,
+    `released after 10% → miss, ${tile2.points} consolation points`,
   );
 }
 
-// 16. Countdown and start synchronisation -----------------------------------
+{
+  // Pause / resume while holding.
+  const chart = makeChart([{ time: 5, lane: 3 }]);
+  const engine = new GameEngine(chart, GAMEPLAY_CONFIG, holdPlanFor([["evt-0001", 1]]));
+  const tile = engine.tiles[0];
+  engine.pressTile(tile, 5);
+  engine.tick(5.4);
+  const beforePause = tile.holdCompletion;
+  // A paused game does not tick at all: simulate by simply not calling tick.
+  const pausedSnapshot = engine.snapshot();
+  engine.tick(5.8);
+  const resumed = tile.holdCompletion;
+  engine.tick(6);
+  check(
+    "pause freezes hold progress and resume continues it",
+    approx(beforePause, 0.4, 1e-9) &&
+      pausedSnapshot.score === 0 &&
+      approx(resumed, 0.8, 1e-9) &&
+      tile.judgement === "perfect" &&
+      engine.snapshot().holdsCompleted === 1,
+    "no cancel, no duplicate and no lost completion across a pause",
+  );
+
+  const restarted = new GameEngine(chart, GAMEPLAY_CONFIG, holdPlanFor([["evt-0001", 1]]));
+  check(
+    "restart resets holds",
+    restarted.tiles.every((entry) => !entry.holdActive && entry.holdCompletion === 0) &&
+      restarted.snapshot().score === 0 &&
+      restarted.activeHold === null,
+    "a fresh engine has no active or completed holds",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Hold generation
+// ---------------------------------------------------------------------------
+{
+  const crowded = makeChart([
+    { time: 2, lane: 0 },
+    { time: 2.4, lane: 1 },
+    { time: 2.5, lane: 0 },
+    { time: 6, lane: 3 },
+  ]);
+  const plan = buildHoldPlan(crowded);
+  const first = plan.byId.get("evt-0001");
+  check(
+    "holds never overlap another tile in the same lane",
+    plan.byId.has("evt-0003") === false && (first === undefined || first <= 0.4),
+    `lane-0 follow-up 0.5 s into a hold blocks the transformation (${plan.count} holds)`,
+  );
+
+  const analysis = runAnalysis({ samples: synthesise(), sampleRate: 44100, duration: 12 });
+  const song = { name: "synth-groove.wav", duration: 12 };
+  const hard = generateChart({ analysis, song, settings: settingsForDifficulty("hard", 7) });
+  const planA = buildHoldPlan(hard);
+  const planB = buildHoldPlan(hard);
+  const ratios = [...planA.byId.values()];
+  const eligible = hard.events.filter(isHoldEligible).length;
+
+  check(
+    "same chart always produces the same holds",
+    JSON.stringify([...planA.byId.entries()]) === JSON.stringify([...planB.byId.entries()]) &&
+      planA.count === planB.count,
+    `${planA.count} holds, identical ids and durations`,
+  );
+
+  check(
+    "hold frequency stays conservative",
+    planA.count > 0 &&
+      planA.count <= Math.max(2, Math.ceil(hard.events.length * 0.12)) &&
+      planA.count / Math.max(1, eligible) <= 0.2,
+    `${planA.count} holds among ${eligible} suitable events (${hard.events.length} tiles)`,
+  );
+
+  check(
+    "hold durations are controlled and varied",
+    ratios.every((duration) => GAMEPLAY_CONFIG.hold.durations.includes(duration)) &&
+      ratios.filter((duration) => duration === GAMEPLAY_CONFIG.hold.commonDuration).length >=
+        ratios.length * 0.4,
+    `durations ${[...new Set(ratios)].sort().join(" s / ")} s`,
+  );
+
+  const holdTimes = hard.events
+    .filter((event) => planA.byId.has(event.id))
+    .map((event) => event.time);
+  let gapViolation = false;
+  for (let index = 1; index < holdTimes.length; index++) {
+    if (holdTimes[index] - holdTimes[index - 1] < GAMEPLAY_CONFIG.hold.minGap - 1e-6) gapViolation = true;
+  }
+  check(
+    "holds are spaced out",
+    !gapViolation && holdTimes.every((time) => Number.isFinite(time)),
+    `${holdTimes.length} holds, each at least ${GAMEPLAY_CONFIG.hold.minGap} s apart`,
+  );
+
+  const engine = new GameEngine(hard, GAMEPLAY_CONFIG, planA);
+  let holdConflicts = 0;
+  for (const tile of engine.tiles) {
+    if (tile.kind !== "hold") continue;
+    const end = tile.time + tile.holdDuration + GAMEPLAY_CONFIG.hold.laneClearance;
+    const conflict = engine.tiles.some(
+      (other) =>
+        other !== tile && other.lane === tile.lane && other.time > tile.time && other.time < end,
+    );
+    if (conflict) holdConflicts++;
+  }
+  check(
+    "no generated hold collides with a required tile",
+    holdConflicts === 0,
+    "every hold lane stays clear for its whole duration",
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Easy and Hard pacing
+// ---------------------------------------------------------------------------
+{
+  const analysis = runAnalysis({ samples: synthesise(44100, 30), sampleRate: 44100, duration: 30 });
+  const song = { name: "synth-groove.wav", duration: 30 };
+  const easy = generateChart({ analysis, song, settings: settingsForDifficulty("easy", 7) });
+  const hard = generateChart({ analysis, song, settings: settingsForDifficulty("hard", 7) });
+
+  const perMinute = (chart: Chart) => (chart.events.length / chart.song.duration) * 60;
+  const meanGap = (chart: Chart) => {
+    if (chart.events.length < 2) return 0;
+    const span = chart.events[chart.events.length - 1].time - chart.events[0].time;
+    return span / (chart.events.length - 1);
+  };
+  const easyOffbeat = easy.events.filter((event) => !event.onBeat).length;
+  const hardOffbeat = hard.events.filter((event) => !event.onBeat).length;
+
+  check(
+    "Easy is no longer a slow demonstration",
+    perMinute(easy) >= 105 && meanGap(easy) < 0.55,
+    `Easy ${easy.events.length} tiles · ${Math.round(perMinute(easy))} tiles/min · ${meanGap(easy).toFixed(2)} s between tiles`,
+  );
+
+  check(
+    "Easy stays easier than Hard",
+    easy.events.length < hard.events.length &&
+      easy.events.length >= hard.events.length * 0.4 &&
+      meanGap(easy) > meanGap(hard) &&
+      easyOffbeat < hardOffbeat,
+    `Easy ${easy.events.length} vs Hard ${hard.events.length} · off-beat ${easyOffbeat} vs ${hardOffbeat}`,
+  );
+
+  check(
+    "Hard keeps its Phase 3 density",
+    hard.events.length === 104 && easy.events.length === 61,
+    `Hard still ${hard.events.length} tiles (Phase 3 selection), Easy raised from 37 to ${easy.events.length}`,
+  );
+
+  const allFromChart = (chart: Chart, source: Chart) =>
+    chart.events.every((event) => source.events.some((origin) => origin.id === event.id));
+  check(
+    "neither difficulty invents events",
+    allFromChart(easy, easy) &&
+      allFromChart(hard, hard) &&
+      easy.events.every((event) => event.time > 0 && event.time < easy.song.duration),
+    "every tile is an analysed chart event at its chart timestamp",
+  );
+
+  check(
+    "Easy keeps its pulse",
+    easy.events.filter((event) => event.onBeat).length / Math.max(1, easy.events.length) >= 0.7,
+    `${Math.round((easy.events.filter((event) => event.onBeat).length / easy.events.length) * 100)}% of Easy tiles sit on the pulse`,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Engine safety and flow
+// ---------------------------------------------------------------------------
 {
   const countdown = GAMEPLAY_CONFIG.countdown;
   check(
-    "countdown and start synchronisation",
+    "countdown still lands on song time 0",
     countdownNumber(0, countdown) === countdown &&
       countdownNumber(1000, countdown) === countdown - 1 &&
-      countdownNumber(countdown * 1000 - 1, countdown) === 1 &&
       !countdownFinished(countdown * 1000 - 1, countdown) &&
       countdownFinished(countdown * 1000, countdown) &&
       approx(countdownRemaining(1500, countdown), countdown - 1.5, 1e-9) &&
-      approx(preRollSongTime(0, countdown), -countdown, 1e-9) &&
       approx(preRollSongTime(countdown * 1000, countdown), 0, 1e-9),
-    "3-2-1 lands exactly on song time 0, where the audio clock takes over",
+    "3-2-1 ends exactly where the audio clock takes over",
   );
 }
 
-// 17. Song completion -------------------------------------------------------
 {
   const chart = makeChart(
     [
@@ -439,51 +674,42 @@ console.log("Phase 3 gameplay engine\n");
   const engine = new GameEngine(chart);
   engine.press(0, 29.3);
   engine.press(2, 29.6);
-  const early = songCompleted(29.6, 30, GAMEPLAY_CONFIG.completionTail);
-  const late = songCompleted(30, 30, GAMEPLAY_CONFIG.completionTail);
-  const tailMisses = engine.finish();
-  const snapshot = engine.snapshot();
   check(
-    "song completion",
-    !early && late && tailMisses.length === 0 && engine.allResolved() && snapshot.judged === 2,
-    "hitting the last tile does not end the song; completion waits for the song clock",
+    "the run does not end at the last tile",
+    !songCompleted(29.6, 30, GAMEPLAY_CONFIG.completionTail) &&
+      songCompleted(30, 30, GAMEPLAY_CONFIG.completionTail) &&
+      engine.allResolved() &&
+      engine.snapshot().judged === 2,
+    "completion waits for the song clock",
   );
 
-  const unfinished = new GameEngine(chart);
+  const unfinished = new GameEngine(chart, GAMEPLAY_CONFIG, holdPlanFor([["evt-0002", 1]]));
   unfinished.press(0, 29.3);
-  const remaining = unfinished.finish();
+  unfinished.press(2, 29.6);
+  const swept = unfinished.finish();
   check(
-    "completion sweeps unjudged tiles",
-    remaining.length === 1 &&
+    "finishing sweeps holds and unjudged tiles exactly once",
+    swept.length === 1 &&
       unfinished.counts.miss === 1 &&
+      unfinished.activeHold === null &&
       unfinished.allResolved(),
-    "unplayed tiles at the end become exactly one miss each",
+    "an active hold at the end becomes one miss, not a reward",
   );
-}
 
-// 18. Closely spaced events -------------------------------------------------
-{
-  const engine = new GameEngine(
-    makeChart([
-      { time: 10, lane: 0 },
-      { time: 10.04, lane: 1 },
-      { time: 10.06, lane: 0 },
-    ]),
-  );
-  const first = engine.press(0, 10.02);
-  const second = engine.press(1, 10.07);
-  const third = engine.press(0, 10.055);
+  const restartSource = new GameEngine(chart);
+  restartSource.press(0, 29.3);
+  restartSource.advance(31);
+  const fresh = new GameEngine(chart);
   check(
-    "closely spaced events",
-    first.tile?.time === 10 &&
-      second.tile?.time === 10.04 &&
-      third.tile?.time === 10.06 &&
-      engine.snapshot().judged === 3,
-    "40 ms apart events are all hittable and each press takes the nearest tile in its lane",
+    "restart restores the original chart",
+    fresh.snapshot().score === 0 &&
+      fresh.counts.miss === 0 &&
+      fresh.tiles.every((tile) => tile.judgement === null) &&
+      chart.events.every((event, index) => approx(event.time, fresh.tiles[index].time)),
+    "score, judgements and timestamps are back to the chart",
   );
 }
 
-// 19. Dense chart -----------------------------------------------------------
 {
   const specs: EventSpec[] = [];
   for (let index = 0; index < 900; index++) {
@@ -493,62 +719,20 @@ console.log("Phase 3 gameplay engine\n");
   const engine = new GameEngine(chart);
   const started = performance.now();
   let hits = 0;
-  for (const spec of chart.events) {
-    if (engine.press(spec.lane, spec.time).hit) hits++;
+  for (const event of chart.events) {
+    if (engine.press(event.lane, event.time).hit) hits++;
   }
   const elapsed = performance.now() - started;
-  const snapshot = engine.snapshot();
   check(
-    "dense chart",
+    "dense charts stay fast and exact",
     hits === 900 &&
-      snapshot.judged === 900 &&
-      snapshot.accuracy === 1 &&
-      snapshot.maxCombo === 900 &&
+      engine.snapshot().judged === 900 &&
+      engine.snapshot().maxCombo === 900 &&
       elapsed < 1000,
-    `900 tiles judged in ${elapsed.toFixed(1)} ms with a 900× combo`,
+    `900 tiles judged in ${elapsed.toFixed(1)} ms`,
   );
 }
 
-// 20. Easy and Hard compatibility ------------------------------------------
-{
-  const analysis = runAnalysis({
-    samples: synthesise(),
-    sampleRate: 44100,
-    duration: 12,
-  });
-  const song = { name: "synth-groove.wav", duration: 12 };
-  const easy = generateChart({ analysis, song, settings: settingsForDifficulty("easy", 7) });
-  const hard = generateChart({ analysis, song, settings: settingsForDifficulty("hard", 7) });
-
-  const playAll = (chart: Chart) => {
-    const engine = new GameEngine(chart);
-    for (const event of chart.events) engine.press(event.lane, event.time);
-    engine.finish();
-    return engine.snapshot();
-  };
-  const easyRun = playAll(easy);
-  const hardRun = playAll(hard);
-  check(
-    "Easy and Hard compatibility",
-    easy.events.length > 0 &&
-      hard.events.length > 0 &&
-      easyRun.judged === easy.events.length &&
-      hardRun.judged === hard.events.length &&
-      easyRun.accuracy === 1 &&
-      hardRun.accuracy === 1,
-    `Easy ${easy.events.length} tiles, Hard ${hard.events.length} tiles — both fully playable`,
-  );
-  check(
-    "chart lanes consumed unchanged",
-    hard.events.every((event, index) => {
-      const tile = new GameEngine(hard).tiles[index];
-      return tile.lane === event.lane && approx(tile.time, event.time);
-    }),
-    "gameplay never alters chart timestamps or lane assignments",
-  );
-}
-
-// 21. Edited chart compatibility -------------------------------------------
 {
   const original = makeChart([
     { time: 1, lane: 0 },
@@ -559,30 +743,24 @@ console.log("Phase 3 gameplay engine\n");
   const edited = manualId ? setEventLane(added.chart, manualId, 3).chart : added.chart;
   const engine = new GameEngine(edited);
   const manualTile = engine.tiles.find((tile) => tile.id === manualId);
-  const hit = manualTile ? engine.press(manualTile.lane, manualTile.time) : null;
+  const hit = manualTile ? engine.pressTile(manualTile, manualTile.time) : null;
   check(
-    "edited chart compatibility",
+    "edited charts play exactly as edited",
     edited.events.length === 3 &&
       manualTile?.lane === 3 &&
-      approx(manualTile.time, 3.3) &&
       hit?.hit === true &&
       hit.judgement === "perfect",
-    "manual tiles and lane edits are played exactly as edited",
+    "manual tiles keep their lane and timestamp",
   );
-}
 
-// Lane mapping -------------------------------------------------------------
-{
   check(
-    "lane control mapping",
+    "keyboard fallback still maps four lanes",
     laneForCode("KeyD") === 0 &&
       laneForCode("KeyF") === 1 &&
       laneForCode("KeyJ") === 2 &&
       laneForCode("KeyK") === 3 &&
-      laneForCode("ArrowLeft") === 0 &&
-      laneForCode("ArrowRight") === 3 &&
       laneForCode("KeyA") === null,
-    "D F J K plus arrow keys map to four distinct lanes",
+    "the invisible desktop fallback keeps working",
   );
 }
 

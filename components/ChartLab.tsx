@@ -207,7 +207,7 @@ export function ChartLab() {
       </main>
 
       <footer className="app-footer">
-        <span>PANUGO CHART LAB · Phase 3</span>
+        <span>PANUGO CHART LAB · Phase 4</span>
         <span>Decoding, analysis, chart generation and gameplay stay in this browser tab — no uploads, no accounts.</span>
       </footer>
     </div>
